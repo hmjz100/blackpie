@@ -3767,6 +3767,11 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, from provider.Pro
 			try.Fail = failShape
 			s.trace.update(tr, func(t *Route) { t.Tries[len(t.Tries)-1] = try })
 			skipped = append(skipped, c.label()+": "+call.Error)
+			if genericInvalidRequest(hw.code(), hw.errBody()) {
+				// The same model and effort are the same request on
+				// another key; try a different group member first.
+				matesLast(cands[i+1:], c)
+			}
 			continue
 		}
 		if !last && hw.failed() && failure(hw.code(), hw.errBody()) == failProxy {

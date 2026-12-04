@@ -1515,6 +1515,38 @@ func promptRefused(status int, body []byte) bool {
 // same tools.
 var shapeWords = lazyre.New(`(?i)failed to deserialize|unknown (item |content |input )?(type|variant|field|parameter)|unknown_parameter|unrecognized (request argument|field|parameter)|extra (inputs|fields) are not permitted|additional properties are not allowed|schema exceeds the maximum (nesting )?depth|schema[^"]{0,60}\bnesting depth\b|function_declarations\[\d+\]\.parameters\b`)
 
+// genericInvalidRequest is a 400 with no useful detail beyond the provider
+// rejecting a validly-shaped request. NVIDIA NIM's
+// {"message":"Invalid request","type":"invalid_request_error","code":400}
+// doesn't say whether the selected model accepts the requested effort or
+// another request option; another group member may.
+func genericInvalidRequest(status int, body []byte) bool {
+	if status != http.StatusBadRequest {
+		return false
+	}
+	type apiError struct {
+		Message string `json:"message"`
+		Type    string `json:"type"`
+		Param   string `json:"param"`
+	}
+	var envelope struct {
+		Message string    `json:"message"`
+		Type    string    `json:"type"`
+		Param   string    `json:"param"`
+		Error   *apiError `json:"error"`
+	}
+	if json.Unmarshal(body, &envelope) != nil {
+		return false
+	}
+	e := apiError{Message: envelope.Message, Type: envelope.Type, Param: envelope.Param}
+	if envelope.Error != nil {
+		e = *envelope.Error
+	}
+	message := strings.TrimSpace(e.Message)
+	return (strings.EqualFold(message, "invalid request") || strings.HasSuffix(strings.ToLower(message), ": invalid request")) &&
+		e.Type == "invalid_request_error" && e.Param == ""
+}
+
 // unsaidWords are Command Code's Provider API turning a request away with
 // nothing but a trace id: {"message":"invalid request error trace_id:
 // <hex>","type":"invalid_request_error"}, a 400 (a 422 before), no code,
@@ -1548,6 +1580,9 @@ var unsaidWords = lazyre.New(`(?i)(^|"|\\"|: )invalid request error trace_id: [0
 // One that also says the account is out of quota or credit (quotaWords,
 // creditWords: "请充值") is that, and rests it (#4095).
 func shapeRefused(status int, body []byte) bool {
+	if genericInvalidRequest(status, body) {
+		return true
+	}
 	// the words are matched decoded, too (#1669)
 	body = wordsOf(body)
 	return (status == 400 || status == 422) && (shapeWords.Match(body) || unsaidWords.Match(body) || customToolRefusal.Match(body) || wrongEndpoint(status, body) || upstreamFailedWords.Match(body)) &&
@@ -1671,7 +1706,7 @@ func retryable(status int, body []byte) bool {
 		// mycf_711)
 		return true
 	case status == 400, status == 422:
-		return quotaWords.Match(body) || unservedWords.Match(body) || refusedWords.Match(body) || shapeWords.Match(body) || unsaidWords.Match(body) || regionWords.Match(body) || wrongEndpoint(status, body) ||
+		return genericInvalidRequest(status, raw) || quotaWords.Match(body) || unservedWords.Match(body) || refusedWords.Match(body) || shapeWords.Match(body) || unsaidWords.Match(body) || regionWords.Match(body) || wrongEndpoint(status, body) ||
 			// a relay's own word that the provider behind it turned the
 			// request away (#4632): another member may answer
 			upstreamFailedWords.Match(body)

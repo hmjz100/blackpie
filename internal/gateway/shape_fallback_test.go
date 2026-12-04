@@ -1,6 +1,9 @@
 package gateway
 
 import (
+	"io"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 
@@ -142,5 +145,86 @@ func TestGroupFailsOverCommandCodesBare400(t *testing.T) {
 		if got := shapeRefused(x.status, []byte(x.body)); got != x.want {
 			t.Errorf("shapeRefused(%d, %s) = %v", x.status, x.body, got)
 		}
+	}
+}
+
+// nvidiaNIMInvalidRequest is the generic 400 NVIDIA NIM answered for
+// z-ai/glm-5.3-flash at max reasoning effort.
+const nvidiaNIMInvalidRequest = `{"message":"Invalid request","type":"invalid_request_error","code":400}`
+
+func TestGenericInvalidRequestClassification(t *testing.T) {
+	for _, tc := range []struct {
+		status int
+		body   string
+		want   bool
+	}{
+		{400, nvidiaNIMInvalidRequest, true},
+		{400, `{"error":{"message":"NVIDIA NIM: Invalid request","type":"invalid_request_error","code":null,"param":null}}`, true},
+		{400, `{"message":"Invalid request","type":"api_error","code":400}`, false},
+		{400, `{"message":"Invalid request","type":"invalid_request_error","param":"reasoning_effort","code":400}`, false},
+		{400, `{"message":"messages: field required","type":"invalid_request_error"}`, false},
+		{422, nvidiaNIMInvalidRequest, false},
+	} {
+		body := []byte(tc.body)
+		if got := genericInvalidRequest(tc.status, body); got != tc.want {
+			t.Errorf("genericInvalidRequest(%d, %s) = %v, want %v", tc.status, tc.body, got, tc.want)
+		}
+		if got := shapeRefused(tc.status, body); got != tc.want {
+			t.Errorf("shapeRefused(%d, %s) = %v, want %v", tc.status, tc.body, got, tc.want)
+		}
+		if got := retryable(tc.status, body); got != tc.want {
+			t.Errorf("retryable(%d, %s) = %v, want %v", tc.status, tc.body, got, tc.want)
+		}
+	}
+}
+
+// An opaque invalid_request_error may be specific to the provider/model,
+// even when changing accounts won't help. Ask another group member before
+// trying another account of the same model.
+func TestGroupFailsOverNVIDIAInvalidRequest(t *testing.T) {
+	fresh(t)
+	var nimSeen, otherSeen []string
+	nim := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		io.ReadAll(r.Body)
+		key := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
+		nimSeen = append(nimSeen, key)
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(400)
+		io.WriteString(w, nvidiaNIMInvalidRequest)
+	}))
+	t.Cleanup(nim.Close)
+	other := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		io.ReadAll(r.Body)
+		otherSeen = append(otherSeen, strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer "))
+		w.Header().Set("Content-Type", "application/json")
+		io.WriteString(w, chatOK)
+	}))
+	t.Cleanup(other.Close)
+	if err := provider.Save(provider.Provider{
+		ID: "nim", Name: "NVIDIA NIM", Chat: nim.URL + "/v1", Models: []string{"z-ai/glm-5.3-flash"},
+		Key: "nim-one", Keys: []provider.KeyAccount{{Name: "second", Key: "nim-two"}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := provider.Save(provider.Provider{
+		ID: "other", Name: "Other", Chat: other.URL + "/v1", Models: []string{"m"}, Key: "other-key",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := provider.SaveGroup(provider.Group{Name: "G", Members: []string{"nim/z-ai/glm-5.3-flash:max", "other/m:max"}, Routing: provider.Ordered}); err != nil {
+		t.Fatal(err)
+	}
+
+	s := New()
+	code, body := postAs(t, s, "", `{"model":"group/g","messages":[{"role":"user","content":"hi"}],"reasoning_effort":"max"}`)
+	if code != 200 || !strings.Contains(body, `"hello"`) {
+		t.Fatalf("%d %s (NIM %v, other %v, trace %+v)", code, body, nimSeen, otherSeen, s.trace.routes[len(s.trace.routes)-1])
+	}
+	if strings.Join(nimSeen, ",") != "nim-one" || strings.Join(otherSeen, ",") != "other-key" {
+		t.Fatalf("tried NIM %v and other %v; want another group member before the same model's other account", nimSeen, otherSeen)
+	}
+	r := s.trace.routes[len(s.trace.routes)-1]
+	if len(r.Tries) != 2 || r.Tries[0].Status != 400 || r.Tries[0].Fail != failShape || r.Tries[0].Rest != nil {
+		t.Fatalf("tries %+v", r.Tries)
 	}
 }
