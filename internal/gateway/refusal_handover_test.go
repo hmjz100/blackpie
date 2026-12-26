@@ -97,7 +97,15 @@ func TestRefusalAfterShownThinkingGoesToTheNext(t *testing.T) {
 				if !strings.Contains(body, "first thought") || !strings.Contains(body, " second thought") || !strings.Contains(body, "from b") {
 					t.Fatalf("not the reasoning and then the next member's answer: %s", body)
 				}
-				for _, w := range []string{"sensitive", "content_filter", "refusal", "1301", "safety filter"} {
+				for _, d := range dataOf(t, body) {
+					typ := gjson.Get(d, "type").String()
+					if typ == "error" || typ == "response.failed" ||
+						gjson.Get(d, "error.code").String() == "1301" ||
+						gjson.Get(d, "response.error.code").String() == "1301" {
+						t.Fatalf("the refusal reached the agent: %s", body)
+					}
+				}
+				for _, w := range []string{"sensitive", "content_filter", "refusal", "safety filter"} {
 					if strings.Contains(body, w) {
 						t.Fatalf("the refusal (%s) reached the agent: %s", w, body)
 					}
