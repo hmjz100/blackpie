@@ -43,6 +43,7 @@ function page() {
     `
 let view = "providers", editing = null, adding = false;
 const blackpie = { page: (v) => (v === "gateway" ? { loads: "providers" } : undefined) };
+const rtView = (v) => v === "routing" || v === "groups";
 `,
     pageLine[0],
     `

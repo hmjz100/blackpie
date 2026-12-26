@@ -174,11 +174,15 @@ type modelRef struct {
 	VendorPicks bool `json:"vendorPicks,omitempty"`
 	Free        bool `json:"free,omitempty"`
 	Zero        bool `json:"zero,omitempty"`
+	// Released is the day it came out (provider.Entry.ReleaseDate): the
+	// Routing page's pickers offer each provider's newest first (elis_pina
+	// on X); "" when nothing dates it
+	Released string `json:"released,omitempty"`
 }
 
 // servedRef is a served model as the Routing page lists it
 func servedRef(e provider.Entry) modelRef {
-	return modelRef{ID: e.ID, Name: e.Name, Provider: e.Provider.ID, PName: e.Provider.Name, Icon: e.Provider.Icon, Context: e.Context, Efforts: e.Efforts, CanFast: provider.CanFast(e.Provider, e.Model), OwnFast: provider.OwnFast(e.Provider, e.Model), Images: seesImages(e), ImagesUnknown: imagesUnknown(e), Sub: e.Provider.Account != nil}
+	return modelRef{ID: e.ID, Name: e.Name, Provider: e.Provider.ID, PName: e.Provider.Name, Icon: e.Provider.Icon, Context: e.Context, Efforts: e.Efforts, CanFast: provider.CanFast(e.Provider, e.Model), OwnFast: provider.OwnFast(e.Provider, e.Model), Images: seesImages(e), ImagesUnknown: imagesUnknown(e), Sub: e.Provider.Account != nil, Released: e.ReleaseDate()}
 }
 
 type poolJSON struct {
@@ -209,9 +213,13 @@ func imagesUnknown(e provider.Entry) bool { return e.ImageInput == nil && !e.Ima
 // name the user gave each (provider.AccountShown), or keys.
 func onOf(p provider.Provider) (kind string, who []string) {
 	if p.Account != nil {
-		who = append(who, p.AccountShown(p.Account.User))
+		if p.AccountServesProxy(p.Account.User) {
+			who = append(who, p.AccountShown(p.Account.User))
+		}
 		for _, q := range p.AlsoOn() {
-			who = append(who, p.AccountShown(q.Account.User))
+			if p.AccountServesProxy(q.Account.User) {
+				who = append(who, p.AccountShown(q.Account.User))
+			}
 		}
 		return "account", who
 	}
@@ -279,7 +287,7 @@ func groupsState() groupsJSON {
 		named[g.Classifier] = true
 	}
 	for _, e := range provider.OfferedDeciders(func(id string) bool { return named[id] }) {
-		out.Deciders = append(out.Deciders, modelRef{ID: e.ID, Name: e.Name, Provider: e.Provider.ID, PName: e.Provider.Name, Icon: e.Provider.Icon, Sub: e.Provider.Account != nil, Free: e.Free, Zero: !e.Free && e.Provider.PricedFree(def, e.Model)})
+		out.Deciders = append(out.Deciders, modelRef{ID: e.ID, Name: e.Name, Provider: e.Provider.ID, PName: e.Provider.Name, Icon: e.Provider.Icon, Sub: e.Provider.Account != nil, Free: e.Free, Zero: !e.Free && e.Provider.PricedFree(def, e.Model), Released: e.ReleaseDate()})
 	}
 	served := provider.Served()
 	for _, e := range served {
@@ -402,7 +410,9 @@ func groupsState() groupsJSON {
 		}
 		pools := keyPools(p)
 		for _, kp := range pools {
-			if len(kp.Who) > 1 {
+			// Keys made for different protocols are separate pools, so a
+			// provider with two enabled keys can have one key in each pool
+			if len(kp.Who) > 1 || len(pools) > 1 {
 				kp.Provider, kp.Name, kp.Icon, kp.Kind, kp.Routing, kp.Affinity, kp.Sink = p.ID, p.Name, p.Icon, "key", p.Routing, p.Affinity, p.Sink
 				if len(pools) == 1 {
 					kp.Protocol = ""
@@ -415,6 +425,10 @@ func groupsState() groupsJSON {
 }
 
 func groupRoutes(mux *http.ServeMux) {
+	groupDraftRoute(mux)
+	groupPlanRoute(mux)
+	groupSavingsRoutes(mux)
+	groupTokensRoutes(mux)
 	mux.HandleFunc("GET /api/groups", func(rw http.ResponseWriter, r *http.Request) {
 		writeJSON(rw, groupsState())
 	})

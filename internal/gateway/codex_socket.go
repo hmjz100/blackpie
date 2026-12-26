@@ -136,14 +136,26 @@ func shunCodexSocket(host string, why string) {
 // WebSocket, and every other request through next.
 type codexSocket struct{ next http.RoundTripper }
 
+type translatedSocketInputKey struct{}
+
 func (t codexSocket) RoundTrip(req *http.Request) (*http.Response, error) {
 	if codexSocketOff.Load() || req.Method != http.MethodPost || req.GetBody == nil ||
 		!provider.CodexTurnURL(req.URL) || codexShunned(req.URL.Host) {
 		return t.next.RoundTrip(req)
 	}
+	overHTTP := false
+	toSocket(req.Context())
+	defer func() { sentOnSocket(req.Context(), !overHTTP) }()
+	viaHTTP := func() (*http.Response, error) {
+		if !overHTTP {
+			toHTTP(req.Context())
+		}
+		overHTTP = true
+		return t.next.RoundTrip(req)
+	}
 	body, ok := codexSocketMessage(req)
 	if !ok {
-		return t.next.RoundTrip(req)
+		return viaHTTP()
 	}
 	msg := codexCreate(body)
 	var shape *codexTurnShape
@@ -157,7 +169,8 @@ func (t codexSocket) RoundTrip(req *http.Request) (*http.Response, error) {
 	}
 	if k := codexKeepTake(key); k != nil {
 		send := msg
-		if d, ok := k.delta(body, shape); ok {
+		translated, _ := req.Context().Value(translatedSocketInputKey{}).(bool)
+		if d, ok := k.delta(body, shape, translated); ok {
 			send = codexCreate(d)
 		}
 		if codexMessageTooBig(req.URL.Host, len(send)) {
@@ -170,11 +183,11 @@ func (t codexSocket) RoundTrip(req *http.Request) (*http.Response, error) {
 		}
 	}
 	if codexMessageTooBig(req.URL.Host, len(msg)) {
-		return t.next.RoundTrip(req)
+		return viaHTTP()
 	}
 	res, err := t.socket(req, msg, key, shape)
 	if errors.Is(err, errCodexSocketFallBack) {
-		return t.next.RoundTrip(req)
+		return viaHTTP()
 	}
 	return res, err
 }
@@ -322,9 +335,14 @@ func (t codexSocket) socket(req *http.Request, msg []byte, key string, shape *co
 		switch {
 		case hs == nil:
 			shunCodexSocket(u.Host, err.Error())
-		case hs.StatusCode == http.StatusUnauthorized || hs.StatusCode == http.StatusTooManyRequests ||
-			hs.StatusCode >= 500:
-			// the account's or a passing fault: HTTP says it as it is
+		case hs.StatusCode == http.StatusUnauthorized || hs.StatusCode == http.StatusPaymentRequired ||
+			hs.StatusCode == http.StatusTooManyRequests || hs.StatusCode >= 500:
+			// the account's or a passing fault: HTTP says it as it is,
+			// and the account rests on it. A 402 too: Copilot's quota
+			// spent (copilotQuotaOut) is one account's, and shunning the
+			// host sent every account there over HTTP for 10 minutes,
+			// the spent one's socket tried again each time it ended
+			// (plugins#2123)
 		default:
 			shunCodexSocket(u.Host, hs.Status)
 		}
@@ -372,6 +390,7 @@ func (t codexSocket) turn(req *http.Request, k *codexKept, msg []byte, shape *co
 		k.close()
 		return nil, ended(err)
 	}
+	wroteSocket(req.Context(), len(msg))
 	header := k.header.Clone()
 	body := &codexSocketBody{c: k.c, ctx: req.Context(), k: k, shape: shape}
 	for range codexSocketPrelude {
@@ -567,6 +586,7 @@ type codexSocketBody struct {
 	k       *codexKept
 	shape   *codexTurnShape // nil: the socket isn't kept after the turn
 	output  []itemSum
+	sealed  []bool
 	pending []byte
 	done    bool
 	err     error
@@ -599,8 +619,9 @@ func (b *codexSocketBody) frame() ([]byte, error) {
 		return nil, nil
 	case "response.output_item.done":
 		if b.shape != nil {
-			if sum, ok := codexReplyItem(data); ok {
+			if sum, sealed, ok := codexReplyItem(data); ok {
 				b.output = append(b.output, sum)
+				b.sealed = append(b.sealed, sealed)
 			} else {
 				b.shape = nil
 			}
@@ -611,7 +632,7 @@ func (b *codexSocketBody) frame() ([]byte, error) {
 			// kept for the conversation's next turn, which may carry on
 			// from this one
 			b.k.fields, b.k.input = b.shape.fields, b.shape.sums
-			b.k.output, b.k.replyID = b.output, id
+			b.k.output, b.k.sealed, b.k.replyID = b.output, b.sealed, id
 			codexKeepPut(b.k)
 		} else {
 			b.k.closeNormally()

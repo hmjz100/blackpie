@@ -80,13 +80,18 @@ const providerUsage = `usage:
   blackpie provider account-cap <id> <account> --window <name> [percent|none|default]
                                           a share for one window alone (e.g. "5 hours" 50): none is no cap on it,
                                           default has it follow the account's cap
-  blackpie provider pool <id> [--accounts a,b,…] [--cap percent|off] [--stop on|off] [--careful on|off]
+  blackpie provider pool <id> [--accounts a,b,… [--for 7d]] [--cap percent|off] [--stop on|off] [--careful on|off]
                                           a subscription's accounts as one pool: which are in use and in what order,
                                           each one's cap, --stop: answer 429 at the caps rather than go on to the
-                                          fallbacks, --careful: read usage again near a cap, holding what can't be read
+                                          fallbacks, --careful: read usage again near a cap, holding what can't be read,
+                                          --for: the accounts left out are used again after that long (7d, 12h)
   blackpie provider account-concurrency <id> [account|key [n|off|default]]
                                           how many requests one account or key has out at once, over every model,
                                           routing group and agent: its own, off for none, default for the provider's
+  blackpie provider budget <id> [day|week|month <amount>|off]
+                                          how much a provider of API keys may spend a day, a week or a month, every
+                                          key and model together, in USD (or ¥) as the Usage page prices its calls:
+                                          at one, routing skips the provider until that period renews
   blackpie provider account-weight <id> [account [n|default]]
                                           a subscription account's share of the requests with routing=weight:
                                           one weighing 3 takes three for each one weighing 1 takes (default 1)
@@ -95,6 +100,9 @@ const providerUsage = `usage:
                                           past either a request is turned away with a 429 (0: no bound)
   blackpie provider rpm <id> [n|off]        how many requests each account or key sends the vendor in any minute;
                                           one more waits for room, up to 2 minutes, then is turned away with a 429
+  blackpie provider first-token <id> [seconds|off]
+                                          how long a streamed reply may take to begin before the next account or key
+                                          is asked; the last is waited for (off: the group's, or none)
   blackpie provider at-once <id> [n|off|default]
                                           how many of its accounts or keys take requests at the same time, the first
                                           in the list; the next takes over when one runs out or fails (off: no limit,
@@ -144,8 +152,8 @@ const providerUsage = `usage:
                                     those go to it as sent, not through blackpie's own search)
        blackpie provider add lmstudio address=http://192.168.1.5:1234
        blackpie provider set lmstudio address=192.168.1.5:1234
-                                   (Ollama, LM Studio, oMLX or MLX-Serve on another port or computer: each of its
-                                    URLs moves there, keeping its path; address= alone puts it back at the default)
+                                   (Ollama, LM Studio, oMLX, MLX-Serve or llama.cpp on another port or computer: each
+                                    of its URLs moves there, keeping its path; address= alone puts it back at the default)
        blackpie provider set ollama unmasked=yes
                                    (a model on this computer or the local network: Settings' redaction leaves its
                                     requests as written; not for a local relay that passes them on to a vendor)
@@ -630,12 +638,16 @@ func providerCmd(args []string) error {
 		return poolCmd(rest)
 	case "account-concurrency", "account-limit":
 		return accountConcurrencyCmd(rest)
+	case "budget", "budgets":
+		return budgetCmd(rest)
 	case "account-weight", "account-weights":
 		return accountWeightCmd(rest)
 	case "queue":
 		return queueCmd(rest)
 	case "rpm":
 		return rpmCmd(rest)
+	case "first-token":
+		return firstTokenCmd(rest)
 	case "at-once", "accounts-at-once":
 		return atOnceCmd(rest)
 	case "refresh-every":
@@ -1405,6 +1417,7 @@ func advertisedURL() string {
 func serve() error {
 	s := gateway.New()
 	go stats.Run(version, "serve")
+	catalog.Seed()         // the shipped copy, when models.dev can't be reached
 	go catalog.KeepFresh() // new models' prices, in a gateway left running
 	// a signed-in account's list exists only at its vendor: asked for here
 	// as the app and the terminal ask (#1789), or a headless gateway offered
@@ -1443,7 +1456,14 @@ func serve() error {
 			fmt.Println(amber.Render("!"), x.Agent+":", x.Why)
 		}
 	}
-	return s.ListenAndServe(context.Background())
+	ctx, stop := context.WithCancel(context.Background())
+	defer stop()
+	drained := make(chan struct{})
+	finish := stopGatewayOnSignal(func() { stop(); <-drained })
+	err := s.ListenAndServe(ctx)
+	close(drained)
+	finish()
+	return err
 }
 
 // importCmd adds the provider a blackpie://import link describes, after
@@ -1858,6 +1878,41 @@ func rpmCmd(rest []string) error {
 		fmt.Printf("%s · each account or key: at most %d requests a minute\n", p.Name, n)
 	} else {
 		fmt.Printf("%s · each account or key: no limit on requests a minute\n", p.Name)
+	}
+	return nil
+}
+
+// firstTokenCmd shows, or sets, how many seconds a provider's streamed
+// reply may take to begin before its next account or key is asked
+// (GoForceX on X).
+func firstTokenCmd(rest []string) error {
+	if len(rest) < 1 || len(rest) > 2 {
+		return fmt.Errorf("blackpie provider first-token <id> [seconds|off]")
+	}
+	p, err := provider.Find(rest[0])
+	if err != nil {
+		return err
+	}
+	if len(rest) > 1 {
+		n := 0
+		switch s := strings.ToLower(strings.TrimSpace(rest[1])); s {
+		case "off", "none", "no", "-":
+		default:
+			if n, err = strconv.Atoi(strings.TrimSuffix(s, "s")); err != nil {
+				return fmt.Errorf("a first token's wait is a whole number of seconds, or off, not %q", rest[1])
+			}
+		}
+		if err := provider.SetFirstToken(p.ID, n); err != nil {
+			return err
+		}
+		if p, err = provider.Find(p.ID); err != nil {
+			return err
+		}
+	}
+	if p.FirstToken > 0 {
+		fmt.Printf("%s · each streamed reply: the next account or key is asked after %ds with no first token\n", p.Name, p.FirstToken)
+	} else {
+		fmt.Printf("%s · each streamed reply: no first-token wait of its own\n", p.Name)
 	}
 	return nil
 }

@@ -188,26 +188,39 @@
       tagged = tagged || [];
     }
   }
-  async function loadListings() {
+  // the list read some time ago, at once; when the server is reading a
+  // newer one (stale), asked again with w(ait), and the page redrawn with
+  // it, unless it is the same, and npm asked of the plugins it adds.
+  // listSeen is the list as the server gave it: merge adds npm's answers
+  // to the page's own. A failed ask again leaves the list as it was
+  let listSeen;
+  async function loadListings(w) {
     try {
-      const r = await api("plugins/listings");
+      const r = await api("plugins/listings?wait=" + (w || ""));
+      if (listSeen === (listSeen = JSON.stringify(r.listings)) && w) return;
       listings = r.listings || [];
       failedList = "";
+      if (r.stale && !w) loadListings(1);
     } catch (e) {
-      failedList = e.message;
+      if (!w) failedList = e.message;
     }
     merge();
+    if (w) drawBody(), askNPM(1);
   }
   // what npm says of the plugins suggested and those installed: drawn
   // when it comes, never waited on
   let npmTries = 0;
-  async function askNPM(only) {
+  // w(ait): what npm said some time ago was given while npm is asked
+  // again (the answer marked stale), and its newer answer, a version
+  // published since, is waited for and drawn
+  async function askNPM(only, w) {
     const names = [...new Set([...(listings || []).map((l) => l.package), ...(mine?.plugins || []).filter((e) => onNPM(e.spec)).map((e) => name(e.spec))])]
       .filter((n) => !only || !npm[n]);
     if (!names.length) return;
     try {
-      const r = await api("plugins/npm?names=" + encodeURIComponent(names.join(",")));
+      const r = await api("plugins/npm?wait=" + (w || "") + "&names=" + encodeURIComponent(names.join(",")));
       Object.assign(npm, r.npm || {});
+      if (r.stale && !w) askNPM(0, 1);
     } catch {}
     merge();
     // one npm said nothing of: unknown (Install), asked again
@@ -324,21 +337,9 @@
       }
       checked = { at: r.at, by };
       merge();
-      const asked = (r.plugins || []).filter((c) => c.status === "update" || c.status === "current" || c.status === "unknown");
-      const ups = asked.filter((c) => c.status === "update" && !c.off).length;
-      const unknown = asked.filter((c) => c.status === "unknown");
-      if (asked.length && unknown.length === asked.length) {
-        status(t("Couldn't check for updates: {error}", { error: whyText(unknown[0]) }), "err", 8000);
-      } else {
-        // with some not checked, "every plugin" isn't known to be up to
-        // date: only the ones checked are (#1942)
-        let msg = ups ? (ups === 1 ? t("1 plugin has an update") : t("{n} plugins have updates", { n: ups }))
-          : unknown.length ? t("No updates for the plugins checked") : t("Every plugin is up to date");
-        if (unknown.length) {
-          msg += " · " + t("{n} couldn't be checked: {error}", { n: unknown.length, error: whyText(unknown[0]) });
-          status(msg, "warn", 8000);
-        } else status(msg, "ok");
-      }
+      // what it found, said once (pluginupdates.js)
+      await import("./pluginupdates.js");
+      pmChecked(r.plugins || [], whyText);
     } catch (e) {
       status(t("Couldn't check for updates: {error}", { error: e.message }), "err", 8000);
     }
@@ -444,6 +445,12 @@
   // A plugin's Update, wherever it is offered: npm has a newer version, or
   // a git one's repository a newer commit. Makes b that button and says
   // whether there is one.
+  const setUpBtn = (b, on, text) => {
+    b.type = "button";
+    b.classList.toggle("busy", on);
+    b.replaceChildren(...(on ? [el("span", "spin")] : []), el("span", "", on ? t("Updating…") : text));
+    b.disabled = busy.size > 0 || checking;
+  };
   function updateButton(b, e) {
     if (!e || e.off) return false;
     const npm = e.latest && e.version && newer(e.latest, e.version);
@@ -451,13 +458,12 @@
     const pkg = name(e.spec);
     const l = (listings || []).find((x) => x.package === pkg);
     b.classList.add("pm-act", "pm-up");
-    b.type = "button";
-    b.textContent = busy.get(pkg) === "upgrade" || busy.get(e.spec) === "upgrade" ? t("Updating…") : t("Update");
-    b.disabled = busy.size > 0 || checking;
+    setUpBtn(b, busy.get(pkg) === "upgrade" || busy.get(e.spec) === "upgrade" || busy.has("*"), t("Update"));
     if (npm) {
       b.title = t("Update to {v}", { v: "v" + e.latest });
-      // the community's would come by itself: Update brings it now
-      if (pkg.startsWith("@magpie-community/") && !/@(?!latest$)[^@/]+$/.test(e.spec.slice(pkg.length))) b.title += "\n" + t("blackpie updates it by itself within the hour; Update does it now");
+      // one blackpie updates by itself would come within the hour: Update
+      // brings it now
+      if (e.auto) b.title += "\n" + t("blackpie updates it by itself within the hour; Update does it now");
     } else b.title = t("Fetches it from {repo} again", { repo: e.spec }) + "\n" + t("{have} installed, {repo} is at {head}", { have: e.commit, repo: e.spec, head: e.head });
     b.onclick = (ev) => {
       ev.stopPropagation();
@@ -1119,8 +1125,13 @@
       body.append(none);
       return;
     }
-    // what the sidebar's dot is about, said where it's acted on: which
-    // plugins have a newer version, and one press to update them all
+    // sorted by name (#481); one head over the card, any updates at its top
+    const card = el("div", "list pm-installed"), list = el("div", "pm-list");
+    const fill = () => list.replaceChildren(...[...es].sort(byName(sortOf("plugins"), shownName)).map(installedRow));
+    const h = el("div", "row-head pm-listhead");
+    h.append(el("span", "label", t("Installed") + " · " + es.length));
+    if (es.length > 1) h.append(el("span", "grow"), sortBy("plugins", NAME_SORTS, fill));
+    body.append(h);
     const outdated = es.filter((e) => (e.latest && e.version && newer(e.latest, e.version)) || (gitBehind(e) && !e.off));
     if (outdated.length) {
       const bar = el("div", "pm-updates");
@@ -1128,24 +1139,15 @@
       bar.append(el("span", "pm-dot"), el("span", "grow", outdated.length === 1
         ? t("A newer version of {name} is out", { name: names })
         : t("Newer versions of {n} plugins are out: {names}", { n: outdated.length, names })));
-      const up = el("button", "pm-act pm-up", busy.has("*") ? t("Updating…") : t("Update all ({n})", { n: outdated.length }));
-      up.type = "button";
-      up.disabled = busy.size > 0 || checking;
+      const up = el("button", "pm-act pm-up");
+      setUpBtn(up, busy.has("*"), t("Update all ({n})", { n: outdated.length }));
       up.onclick = () => act("*", "update", {}, () => status(t("Plugins updated"), "ok"));
       bar.append(up);
-      body.append(bar);
-    }
-    // by name, in the order the reader picked (#481), not the order they
-    // were installed in
-    const list = el("div", "list pm-list");
-    const fill = () => list.replaceChildren(...[...es].sort(byName(sortOf("plugins"), shownName)).map(installedRow));
-    if (es.length > 1) {
-      const h = el("div", "row-head pm-listhead");
-      h.append(el("span", "grow"), sortBy("plugins", NAME_SORTS, fill));
-      body.append(h);
+      card.append(bar);
     }
     fill();
-    body.append(list);
+    card.append(list);
+    body.append(card);
     const foot = el("div", "pm-foot");
     foot.append(el("span", "", mine.bun ? t("Plugins run on Bun {v}", { v: mine.bunVersion }) : ""), el("span", "grow"));
     // npm has versions to ask for, and a git one's repository commits; a
@@ -1593,46 +1595,17 @@
     return d;
   }
 
-  // a README on its way: its lines pulse under blackpie's bird, sitting
-  // still on the first (it bounced down them, a frame of script each until
-  // 10-30); leave() sends it off when the README comes. Its marks are data-*,
-  // not classes, so the dialog's observer doesn't place it again
+  // a README on its way: four pulsing skeleton lines
   function bounceLoader() {
-    const box = el("div", "pm-bounce"), s = document.createElementNS("http://www.w3.org/2000/svg", "svg"), b = el("div", "sk-bird");
+    const box = el("div", "pm-bounce"), s = document.createElementNS("http://www.w3.org/2000/svg", "svg");
     s.innerHTML = "<path/><path/><path/><path/>";
-    b.innerHTML = BIRD;
-    box.append(s, b);
+    box.append(s);
     const ps = [...s.children], ws = [1, .94, .6, .82];
-    // the bird is placed by its feet: f faces it, r leans it, sx/sy squash it
-    let W = 0, x = 0, y = 0, f = 1, r = 0, sx = 1, sy = 1, gone = false;
-    const put = (o) => { ({ x = x, y = y, f = f, r = r, sx = sx, sy = sy } = o); b.style.transform = `translate(${x}px,${y}px) rotate(${r * f}deg) scale(${f * sx},${sy})`; };
-    // a step over frames; it stops when the box is gone
-    const tween = (ms, fn, ease = (t) => t) => new Promise((ok, no) => {
-      const t0 = performance.now();
-      const step = (now) => {
-        if (!box.isConnected) return no();
-        const t = Math.min(1, (now - t0) / ms);
-        fn(ease(t), t);
-        t < 1 ? requestAnimationFrame(step) : ok();
-      };
-      requestAnimationFrame(step);
+    requestAnimationFrame(() => {
+      if (!box.isConnected) return;
+      const W = box.clientWidth;
+      ps.forEach((p, i) => p.setAttribute("d", `M5 ${18 + i * 22}H${Math.max(10, W * ws[i] - 5)}`));
     });
-    const easeIn = (t) => t * t * t;
-    (async () => {
-      await new Promise(requestAnimationFrame);
-      if (!box.isConnected || gone) return;
-      W = box.clientWidth;
-      ps.forEach((p, i) => p.setAttribute("d", `M5 ${31 + i * 22}H${W * ws[i] - 5}`));
-      put({ x: .16 * W, y: 26 });
-    })().catch(() => {});
-    box.leave = () => {
-      gone = true;
-      box.dataset.gone = b.dataset.flap = "";
-      const xa = x, ya = y;
-      tween(420, (e) => put({ x: xa + (W + 60 - xa) * e, y: ya - (ya + 80) * e, f: 1, r: -14, sx: 1, sy: 1 }), easeIn)
-        // gone once the dialog has grown to the README, not while it does
-        .then(() => tween(200, () => {})).then(() => box.remove(), () => {});
-    };
     return box;
   }
 
@@ -1680,6 +1653,8 @@
     const upd = el("span", "v", "…");
     fact(t("Updated"), upd);
     if (l.providers?.length) fact(t("Signs in to"), l.providers.join(t(", ")));
+    // an installed one's own Automatic updates switch (pluginupdates.js)
+    import("./pluginupdates.js").then(() => pmAuto(fact, l.package, { entryOf, refresh, isPath }), () => {});
     main.append(facts);
     const links = el("div", "pm-links");
     const link = (label, href) => {
@@ -1726,20 +1701,11 @@
     const tick = setInterval(() => { if (!ed.isConnected) return stop(); redrawAct(); }, 600);
     function stop() { clearInterval(tick); }
     // the README takes the skeleton's place, and the dialog grows to it on
-    // the spring it opened on, centred as it goes, not in one jump; the
-    // bird flies off over it
+    // the spring it opened on, centred as it goes, not in one jump
     const fill = (n) => {
-      const d = ed.parentElement, h = d.offsetHeight, y = d.style.top, wait = readme.querySelector(".pm-bounce");
-      const m = d.parentElement, at = wait?.getBoundingClientRect(), o = m.getBoundingClientRect();
+      const d = ed.parentElement, h = d.offsetHeight, y = d.style.top;
       readme.replaceChildren(n);
       if (!ed.isConnected || calm()) return;
-      // it leaves from over the dialog, where it was: anywhere in it, WebKit
-      // lays the fields out 8px short while it is there
-      if (wait) {
-        Object.assign(wait.style, { top: at.top - o.top + m.scrollTop + "px", left: at.left - o.left + m.scrollLeft + "px", width: at.width + "px" });
-        m.append(wait);
-        wait.leave();
-      }
       holdModal();
       d.animate([{ height: h + "px", top: y, overflow: "hidden" }, { height: d.offsetHeight + "px", top: d.style.top, overflow: "hidden" }], { duration: 570, easing: SPRING });
       n.animate([{ opacity: 0 }, { opacity: 1 }], { duration: 300, easing: "ease-out" });

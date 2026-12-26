@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=blackpie
+Comment=Every agent's model. One place.
+Exec=@EXE@ %u
+Icon=blackpie
+StartupWMClass=blackpie
+Categories=Development;Utility;
+MimeType=x-scheme-handler/blackpie;
+Terminal=false

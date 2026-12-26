@@ -441,8 +441,8 @@ func readResponsesFor(body []byte, facts, keepInstructions bool) (*Request, erro
 			case (it.Type == "function_call_output" || it.Type == "custom_tool_call_output") && facts:
 				r.Messages = append(r.Messages, Message{Role: "user", Parts: []Part{{Kind: ToolResult, CallID: it.CallID}}})
 			case it.Type == "function_call_output" || it.Type == "custom_tool_call_output":
-				out, images := toolOutput(it.Output)
-				part := Part{Kind: ToolResult, CallID: it.CallID, Text: out, Images: images}
+				out, images, audio := toolOutput(it.Output)
+				part := Part{Kind: ToolResult, CallID: it.CallID, Text: out, Images: images, Audio: audio}
 				if it.CallID == "" {
 					// Native account requests may still need translation to
 					// collect a streamed response for a non-streaming client.
@@ -875,7 +875,9 @@ func orphanedToolOutputs(body []byte) []byte {
 			out = append(out, raw)
 			continue
 		}
-		text, images := toolOutput(item.Output)
+		// a recording is told of in the text: a Chat upstream's user
+		// message takes no audio from blackpie (chat.go's File)
+		text, images, _ := toolOutput(item.Output)
 		content := []map[string]any{}
 		if text != "" {
 			content = append(content, map[string]any{"type": "input_text", "text": text})
@@ -1029,15 +1031,59 @@ func withoutSearchCalls(body []byte) []byte {
 }
 
 // mergeTurns joins consecutive messages of the same role, since the
-// Responses API splits an assistant turn into one item per part.
+// Responses API splits an assistant turn into one item per part. A user
+// message joined after tool results is marked where it begins (opens): the
+// message Codex sends next after a turn that ended on its tool results —
+// interrupted, or failed with no answer — is the user's next turn, as a
+// message after a Chat tool message or an Anthropic tool_result message
+// is, and turnIn tells it so.
+//
+// Each run of messages it joins gets one slice of its parts' sum, and out
+// is made for the runs: grown an append at a time they were copied again
+// and again, ~670 KB of a long Codex turn's reading. A joined message's
+// parts are always a slice of their own, so nothing is written into one
+// of msgs'.
 func mergeTurns(msgs []Message) []Message {
-	var out []Message
-	for _, m := range msgs {
-		if n := len(out); n > 0 && out[n-1].Role == m.Role && (m.Role == "user" || m.Role == "assistant") {
-			out[n-1].Parts = append(out[n-1].Parts, m.Parts...)
+	joins := func(i int) bool {
+		r := msgs[i].Role
+		return i > 0 && msgs[i-1].Role == r && (r == "user" || r == "assistant")
+	}
+	runs := 0
+	for i := range msgs {
+		if !joins(i) {
+			runs++
+		}
+	}
+	if runs == 0 {
+		return nil
+	}
+	out := make([]Message, 0, runs)
+	for i := 0; i < len(msgs); {
+		j := i + 1
+		for j < len(msgs) && joins(j) {
+			j++
+		}
+		if j == i+1 {
+			out = append(out, msgs[i])
+			i = j
 			continue
 		}
-		out = append(out, m)
+		n := 0
+		for _, m := range msgs[i:j] {
+			n += len(m.Parts)
+		}
+		if n == 0 {
+			// nothing to join: the first one's parts as they were, nil or not
+			out = append(out, msgs[i])
+			i = j
+			continue
+		}
+		parts := make([]Part, 0, n)
+		for _, m := range msgs[i:j] {
+			parts = append(parts, m.Parts...)
+		}
+		out = append(out, Message{Role: msgs[i].Role, Parts: parts})
+		i = j
 	}
 	return out
 }
@@ -1470,7 +1516,11 @@ func buildResponses(r *Request, model, host string, rejectTemp bool) []byte {
 	if r.CacheKey != "" {
 		out["prompt_cache_key"] = r.CacheKey
 	}
-	if r.System != "" {
+	if r.System != "" && provider.InstructionsAfterInput(model) {
+		// GPT-6.2 reads top-level instructions after the input, uncached
+		// every turn: the system prompt goes first in it instead
+		out["input"] = append([]any{provider.DeveloperMessage(r.System)}, input...)
+	} else if r.System != "" {
 		out["instructions"] = r.System
 	}
 	if r.MaxTokens > 0 {
@@ -1961,6 +2011,9 @@ func (d *responsesDecoder) decode(data string, emit func(Event)) error {
 			if status == 0 {
 				status, said = fs, fsaid
 			}
+			if status == 0 {
+				status = namedEventStatus(data)
+			}
 			emit(Event{Kind: KError, Text: cmp.Or(msg, streamErrorText(data)), Code: code, Status: status, Said: said})
 			return nil
 		}
@@ -1996,6 +2049,9 @@ func (d *responsesDecoder) decode(data string, emit func(Event)) error {
 		code, fs, fsaid := filterRefused(data)
 		if status == 0 {
 			status, said = fs, fsaid
+		}
+		if status == 0 {
+			status = namedEventStatus(data)
 		}
 		emit(Event{Kind: KError, Text: cmp.Or(msg, streamErrorText(data)), Code: code, Status: status, Said: said})
 	}

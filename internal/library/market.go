@@ -1,6 +1,7 @@
 package library
 
 import (
+	"context"
 	"crypto/sha256"
 	_ "embed"
 	"encoding/hex"
@@ -99,6 +100,7 @@ var featured = []MarketServer{
 	browserServer(),
 	searchServer(),
 	visionServer(),
+	sessionsServer(),
 	remoteServer("context7", "Context7", "Upstash", gh("upstash"), "https://mcp.context7.com/mcp",
 		"Up-to-date documentation and code examples for any library, straight into the prompt.", false,
 		Input{Key: "CONTEXT7_API_KEY", Where: "header", Label: "API key", Description: "Optional — raises the rate limit. From context7.com/dashboard", Secret: true, format: "{}"}),
@@ -234,6 +236,22 @@ func visionServer() MarketServer {
 	return m
 }
 
+// sessionsServerName is the name Blackpie Sessions' server is written
+// under, the name the gateway's own sessions server goes by (ownMCP).
+const sessionsServerName = "blackpie-sessions"
+
+// sessionsServer is Blackpie Sessions: what was said in every agent's
+// sessions on this computer, as search_sessions and read_session, through
+// `blackpie mcp sessions`, which passes each call to the gateway's
+// SessionsMCPPath (cryingLiu on X). An agent given it reads the user's
+// other conversations, so it is given only to the agents picked for it.
+func sessionsServer() MarketServer {
+	m := localServer(sessionsServerName, "Blackpie Sessions", "Blackpie", "https://usemagpie.ai/favicon.png", "https://usemagpie.ai",
+		"Search and read what was said in every agent's sessions on this computer: an earlier conversation, decision or fix, from Claude Code, Codex or any agent Blackpie reads.", blackpieCommand, []string{"mcp", "sessions"})
+	m.OptIn = true
+	return m
+}
+
 // selfCommand is the server's command and env for this blackpie: its binary
 // by full path, and the gateway's address when it isn't the default one.
 func selfCommand(s *Server) {
@@ -344,7 +362,7 @@ func serverKey(s *Server) string {
 	if s.Remote() {
 		return strings.TrimSuffix(strings.ToLower(s.URL), "/")
 	}
-	if len(s.Args) == 2 && s.Args[0] == "mcp" && (s.Args[1] == "image" || s.Args[1] == "browser" || s.Args[1] == "search" || s.Args[1] == "vision") {
+	if len(s.Args) == 2 && s.Args[0] == "mcp" && (s.Args[1] == "image" || s.Args[1] == "browser" || s.Args[1] == "search" || s.Args[1] == "vision" || s.Args[1] == "sessions") {
 		return "blackpie mcp " + s.Args[1] // blackpie's own, wherever its binary is
 	}
 	for _, a := range s.Args {
@@ -851,13 +869,18 @@ type MarketSkill struct {
 // magpie-community/plugins, beside its plugins. blackpie-setup has an agent
 // set blackpie up as the user asks, through its commands (Leyuu_5 on X: so
 // many features that an AI could do the setting up); blackpie-quota reads
-// what blackpie quota tells (ttmouse on X).
+// what blackpie quota tells (ttmouse on X); blackpie-sessions searches and
+// reads every agent's sessions through blackpie sessions search and show
+// (yansheng1003 on X).
 var featuredSkills = []MarketSkill{{
 	Source: "magpie-community/plugins", SkillID: "blackpie-setup", Name: "blackpie-setup", Official: true, Featured: true,
 	Description: "Set blackpie up as you ask, through its own commands: add keys and subscriptions, point agents at models, build routing groups with fallbacks and time-of-day rules, give devices gateway keys with budgets, and share MCP servers and instructions with every agent.",
 }, {
 	Source: "magpie-community/plugins", SkillID: "blackpie-quota", Name: "blackpie-quota", Official: true, Featured: true,
 	Description: "Check how much is left of the user's AI subscriptions, coding plans and API key balances through blackpie: each usage window's percent used and when it resets, each key's balance, and wait until a subscription has allowance again.",
+}, {
+	Source: "magpie-community/plugins", SkillID: "blackpie-sessions", Name: "blackpie-sessions", Official: true, Featured: true,
+	Description: "Search what was said in every coding agent's sessions on this computer through blackpie, Claude Code's, Codex's and the others', and read the session a hit is in: find an earlier conversation, decision or fix.",
 }}
 
 type skillsShEntry struct {
@@ -1106,21 +1129,18 @@ func SkillsAbout(ids []string) map[string]string {
 // and gives it to the agents named — to every agent that can have skills
 // when none are.
 func InstallMarketSkill(source, id string, agents []string) (*Result, error) {
-	if !repoRe.MatchString(source) {
-		return nil, fmt.Errorf("%s isn't a GitHub repository", source)
-	}
-	// only this skill's folder, when the repository is too big to
-	// download whole (#2794)
-	p, err := cachedProbeFor(source, id)
+	return InstallMarketSkillCtx(context.Background(), source, id, agents)
+}
+
+// InstallMarketSkillCtx is InstallMarketSkill whose download ctx stops;
+// once the library's change begins it goes on.
+func InstallMarketSkillCtx(ctx context.Context, source, id string, agents []string) (*Result, error) {
+	p, i, err := marketSkillCandidate(ctx, source, id)
 	if err != nil {
 		return nil, err
 	}
-	i := slices.IndexFunc(p.Candidates, func(c Candidate) bool { return c.Name == id })
-	if i < 0 {
-		i = slices.IndexFunc(p.Candidates, func(c Candidate) bool { return lastPart(c.Path) == id })
-	}
-	if i < 0 {
-		return nil, fmt.Errorf("%s has no skill %s any more", source, id)
+	if !dlInstalling(ctx) {
+		return nil, ErrCancelled
 	}
 	if agents == nil {
 		for _, t := range Targets() {
@@ -1133,6 +1153,29 @@ func InstallMarketSkill(source, id string, agents []string) (*Result, error) {
 	// offered as new by a check, beside it
 	path := p.Candidates[i].Path
 	return installChange(func(l *Library, in *installed) error { return installFrom(l, p, []string{path}, agents, false, in) })
+}
+
+// marketSkillCandidate is the market skill id of the GitHub repository source,
+// as its probe found it: the probe is shared by the check and the install
+// for its 15 minutes, so what was checked is what is installed.
+func marketSkillCandidate(ctx context.Context, source, id string) (*Probe, int, error) {
+	if !repoRe.MatchString(source) {
+		return nil, 0, fmt.Errorf("%s isn't a GitHub repository", source)
+	}
+	// only this skill's folder, when the repository is too big to
+	// download whole (#2794)
+	p, err := cachedProbeFor(ctx, source, id)
+	if err != nil {
+		return nil, 0, err
+	}
+	i := slices.IndexFunc(p.Candidates, func(c Candidate) bool { return c.Name == id })
+	if i < 0 {
+		i = slices.IndexFunc(p.Candidates, func(c Candidate) bool { return lastPart(c.Path) == id })
+	}
+	if i < 0 {
+		return nil, 0, fmt.Errorf("%s has no skill %s any more", source, id)
+	}
+	return p, i, nil
 }
 
 // ---- icons ------------------------------------------------------------------

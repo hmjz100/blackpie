@@ -13,10 +13,12 @@ import (
 	"path"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
 	"github.com/hmjz100/blackpie/internal/provider"
+	"github.com/tidwall/gjson"
 )
 
 // ---- OpenAI Chat Completions --------------------------------------------------
@@ -141,15 +143,28 @@ func readChat(body []byte, facts bool) (*Request, error) {
 				r.Messages = append(r.Messages, Message{Role: "user", Parts: []Part{{Kind: ToolResult, CallID: m.ToolCallID}}})
 				continue
 			}
-			out, images := toolOutput(m.Content)
-			r.Messages = append(r.Messages, Message{Role: "user", Parts: []Part{{Kind: ToolResult, CallID: m.ToolCallID, Text: out, Images: images}}})
+			out, images, audio := toolOutput(m.Content)
+			r.Messages = append(r.Messages, Message{Role: "user", Parts: []Part{{Kind: ToolResult, CallID: m.ToolCallID, Text: out, Images: images, Audio: audio}}})
 		}
 	}
 	r.System = strings.Join(sys, "\n\n")
 	r.WebSearch = len(c.WebSearchOptions) > 0 && string(c.WebSearchOptions) != "null"
-	for _, t := range c.Tools {
+	for i, t := range c.Tools {
 		if strings.HasPrefix(t.Type, "web_search") {
 			r.WebSearch = true
+		}
+		if t.Function.Name == "" {
+			// Google's own tools as Gemini spells them, which LiteLLM's
+			// and Gemini's other OpenAI-shaped clients send among the
+			// tools — {"googleSearch":{}}, {"url_context":{}} — or by
+			// type, {"type":"url_context"}: googleSearch is the web
+			// search, the rest go on to a Gemini upstream (GoogleTools).
+			// Read as functions, they went out as tools with no name.
+			if search, kept, ok := chatGoogleTool(gjson.GetBytes(body, "tools."+strconv.Itoa(i))); ok {
+				r.WebSearch = r.WebSearch || search
+				r.GoogleTools = append(r.GoogleTools, kept...)
+				continue
+			}
 		}
 		if t.Type != "" && t.Type != "function" {
 			continue
@@ -194,6 +209,10 @@ func chatParts(raw json.RawMessage) []Part {
 			FileID   string `json:"file_id"`
 			Filename string `json:"filename"`
 		} `json:"file"`
+		InputAudio struct {
+			Data   string `json:"data"`
+			Format string `json:"format"`
+		} `json:"input_audio"`
 	}
 	decodeJSON(raw, &items)
 	var out []Part
@@ -209,9 +228,32 @@ func chatParts(raw json.RawMessage) []Part {
 			if p, ok := chatFile(it.File.FileData, it.File.FileID, it.File.Filename); ok {
 				out = append(out, p)
 			}
+		case "input_audio":
+			// a recording, as OpenAI's Chat takes one ({data, format}):
+			// a Gemini upstream is given it inline, the others are told
+			// of it (attachmentText)
+			if it.InputAudio.Data != "" {
+				out = append(out, Part{Kind: File, MediaType: audioType(it.InputAudio.Format), Data: it.InputAudio.Data})
+			}
 		}
 	}
 	return out
+}
+
+// audioType is the media type of a Chat input_audio's format: wav and mp3
+// are OpenAI's, a type given whole is kept, and the others are taken as
+// audio/<format>, as Gemini names them (audio/aac, audio/flac, audio/ogg).
+func audioType(format string) string {
+	f := strings.ToLower(strings.TrimSpace(format))
+	switch {
+	case f == "":
+		return "audio/wav"
+	case strings.Contains(f, "/"):
+		return f
+	case f == "mpeg":
+		return "audio/mp3"
+	}
+	return "audio/" + f
 }
 
 // chatFile is a Chat Completions file part (a PDF, say) as a file of the
@@ -605,6 +647,9 @@ func buildChat(r *Request, model, host string, rejectTemp bool) []byte {
 		out["plugins"] = []map[string]any{{"id": "web"}}
 	}
 	b, _ := marshalBody(out, "messages")
+	if r.openCodeOut > 0 {
+		b = openCodeChatBody(b, r.openCodeOut)
+	}
 	return b
 }
 
@@ -633,13 +678,20 @@ func buildChat(r *Request, model, host string, rejectTemp bool) []byte {
 //     reasoning — is dropped inside a pending exchange, where it would
 //     sit between calls and their answers. One with neither text nor
 //     calls was taken out before, wherever it stood
-//     (withoutSilentAssistants, #2599).
+//     (withoutSilentAssistants, #2599);
+//   - a system or developer message between the calls and their tool
+//     messages goes after them: DeepSeek takes it for the message after
+//     the calls and refuses the request ("tool_use ids were found
+//     without tool_result blocks immediately after"), and read as the
+//     turn after them it gave the calls synthetic results and the real
+//     ones went as user text.
 func pairToolMessages(msgs []map[string]any) []map[string]any {
 	out := make([]map[string]any, 0, len(msgs))
 	var pending []string          // calls of the last assistant message with tool_calls
 	order := map[string]int{}     // a pending call's place among them
 	answered := map[string]bool{} // pending calls a tool message answered
 	var tools []map[string]any    // answers to pending, held for sorting
+	var held []map[string]any     // system messages after pending's calls
 
 	flushTools := func() {
 		if len(tools) == 0 {
@@ -660,6 +712,8 @@ func pairToolMessages(msgs []map[string]any) []map[string]any {
 			}
 		}
 		pending, order, answered = nil, map[string]int{}, map[string]bool{}
+		out = append(out, held...)
+		held = nil
 	}
 	// toolAsUser turns a tool message that answers no pending call into a
 	// user message carrying its result. A user message just emitted takes
@@ -715,6 +769,15 @@ func pairToolMessages(msgs []map[string]any) []map[string]any {
 			}
 			answered[id] = true
 			tools = append(tools, m)
+		case "system", "developer":
+			if len(pending) > 0 {
+				// between the calls and their tool messages, which must
+				// follow them at once (DeepSeek, Kimi): it goes after
+				// them, and the results it stood before stay results
+				held = append(held, m)
+				continue
+			}
+			out = append(out, m)
 		default:
 			flushPending()
 			out = append(out, m)
@@ -1341,6 +1404,9 @@ func (d *chatDecoder) decode(data string, emit func(Event)) error {
 	}
 	if ch.Error != nil {
 		code, status, said := filterRefused(data)
+		if status == 0 {
+			status = namedEventStatus(data)
+		}
 		emit(Event{Kind: KError, Text: cmp.Or(ch.Error.Message, streamErrorText(data)), Code: code, Status: status, Said: said})
 		return nil
 	}
@@ -1521,7 +1587,7 @@ func stopFromChat(s string) string {
 		return "length"
 	case "tool_calls", "function_call":
 		return "tool"
-	case "content_filter", "sensitive": // "sensitive": Zhipu's filter
+	case "content_filter", "content-filter", "sensitive": // "sensitive": Zhipu's filter
 		return "filter"
 	}
 	return "stop"
@@ -1685,4 +1751,29 @@ func renderChat(res Result, model string) []byte {
 		"choices": []map[string]any{{"index": 0, "message": msg, "finish_reason": stopToChat(res.Stop)}},
 		"usage":   res.Usage.chat()})
 	return b
+}
+
+// chatGoogleTool reads a Chat request's tool that is one of Google's own,
+// keyed by its name ({"googleSearch":{}}) or typed with it
+// ({"type":"url_context"}, its settings under the same name if any): ok
+// when it is one.
+func chatGoogleTool(t gjson.Result) (search bool, kept []json.RawMessage, ok bool) {
+	var m map[string]json.RawMessage
+	if !t.IsObject() || json.Unmarshal([]byte(t.Raw), &m) != nil {
+		return false, nil, false
+	}
+	if typ := snakeToCamel(t.Get("type").String()); typ != "" {
+		if !googleSearchTools[typ] && !googleToolNames[typ] {
+			return false, nil, false
+		}
+		v := m[t.Get("type").String()]
+		if len(v) == 0 {
+			v = m[typ]
+		}
+		search, kept = googleTools(map[string]json.RawMessage{typ: v}, true)
+		return search, kept, true
+	}
+	delete(m, "type")
+	search, kept = googleTools(m, true)
+	return search, kept, search || len(kept) > 0
 }

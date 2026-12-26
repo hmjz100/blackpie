@@ -1,10 +1,14 @@
 package sessions
 
 import (
+	"database/sql"
+	"os"
 	"path/filepath"
 	"slices"
 	"testing"
 	"time"
+
+	_ "modernc.org/sqlite"
 )
 
 // #2097 (parkavenue9639): Antigravity CLI's own calls reach the usage
@@ -50,5 +54,110 @@ func TestAgyCalls(t *testing.T) {
 		if c.Msg == "" {
 			t.Errorf("call %d: no step id to count it once by", i)
 		}
+	}
+}
+
+func TestAgyCallsReadsModel(t *testing.T) {
+	claude, _ := setup(t)
+	p := filepath.Join(filepath.Dir(claude), "home", ".gemini", "antigravity-cli", "brain", "conv-model-1", ".system_generated", "logs", "transcript_full.jsonl")
+	if err := os.MkdirAll(filepath.Dir(p), 0755); err != nil {
+		t.Fatal(err)
+	}
+	line := `{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-11-29T06:00:00Z","model":"gemini-4-neon-high","input_tokens":1200,"cache_read_tokens":5000,"output_tokens":300,"content":"ok"}` + "\n"
+	if err := os.WriteFile(p, []byte(line), 0644); err != nil {
+		t.Fatal(err)
+	}
+	var got []Call
+	for _, c := range Calls(time.Time{}) {
+		if c.Agent == "agy" {
+			got = append(got, c)
+		}
+	}
+	if len(got) != 1 || got[0].Model != "gemini-4-neon-high" || got[0].Input != 1200 || got[0].Output != 300 || got[0].CacheRead != 5000 {
+		t.Fatalf("got=%+v, want 1 agy call with model gemini-4-neon-high", got)
+	}
+}
+
+func TestAgyStepTimingProtobuf(t *testing.T) {
+	varint := func(v uint64) []byte {
+		var b []byte
+		for v >= 0x80 {
+			b = append(b, byte(v)|0x80)
+			v >>= 7
+		}
+		return append(b, byte(v))
+	}
+	tsField := func(fn uint64, sec, nanos uint64) []byte {
+		sub := append(append([]byte{0x08}, varint(sec)...), append([]byte{0x10}, varint(nanos)...)...)
+		out := varint(fn<<3 | 2)
+		out = append(out, varint(uint64(len(sub)))...)
+		return append(out, sub...)
+	}
+	var meta []byte
+	meta = append(meta, tsField(1, 1795745036, 829000000)...) // created_at
+	meta = append(meta, tsField(6, 1795745041, 346000000)...) // first token (+4517ms)
+	meta = append(meta, tsField(7, 1795745044, 101000000)...) // completed_at (+7272ms)
+	if got := stepTimesOf(meta); got != (stepTimes{ttft: 4517, millis: 7272}) {
+		t.Fatalf("got %+v, want 4517 7272", got)
+	}
+}
+
+func TestAgyCallsReadsGenMetadataServedModel(t *testing.T) {
+	varint := func(v uint64) []byte {
+		var b []byte
+		for v >= 0x80 {
+			b = append(b, byte(v)|0x80)
+			v >>= 7
+		}
+		return append(b, byte(v))
+	}
+	lenField := func(fn uint64, sub []byte) []byte {
+		out := varint(fn<<3 | 2)
+		out = append(out, varint(uint64(len(sub)))...)
+		return append(out, sub...)
+	}
+	mapEntry := func(k, v string) []byte {
+		return append(lenField(1, []byte(k)), lenField(2, []byte(v))...)
+	}
+	// f1: {19: "gemini-4-neon", 20: {"last_step_index": "0"}} -> step 1
+	f1 := append(lenField(19, []byte("gemini-4-neon")), lenField(20, mapEntry("last_step_index", "0"))...)
+	genBlob := lenField(1, f1)
+	if step, ok := agyGenStep(genBlob); !ok || step != 1 || agAppModel(genBlob) != "gemini-4-neon" {
+		t.Fatalf("generator = (%d, %v, %q), want (1, true, gemini-4-neon)", step, ok, agAppModel(genBlob))
+	}
+
+	claude, _ := setup(t)
+	base := filepath.Join(filepath.Dir(claude), "home", ".gemini", "antigravity-cli")
+	sess := "conv-gen-1"
+	p := filepath.Join(base, "brain", sess, ".system_generated", "logs", "transcript_full.jsonl")
+	if err := os.MkdirAll(filepath.Dir(p), 0755); err != nil {
+		t.Fatal(err)
+	}
+	line := `{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-11-30T06:00:00Z","model":"gemini-4-neon-high","input_tokens":1200,"cache_read_tokens":5000,"output_tokens":300,"content":"ok"}` + "\n"
+	if err := os.WriteFile(p, []byte(line), 0644); err != nil {
+		t.Fatal(err)
+	}
+	dbPath := filepath.Join(base, "conversations", sess+".db")
+	if err := os.MkdirAll(filepath.Dir(dbPath), 0755); err != nil {
+		t.Fatal(err)
+	}
+	db, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`CREATE TABLE gen_metadata (idx INTEGER PRIMARY KEY, data BLOB, size INTEGER); INSERT INTO gen_metadata (idx, data, size) VALUES (1, ?, 0);`, genBlob); err != nil {
+		db.Close()
+		t.Fatal(err)
+	}
+	db.Close()
+
+	var got []Call
+	for _, c := range Calls(time.Time{}) {
+		if c.Agent == "agy" && c.Session == sess {
+			got = append(got, c)
+		}
+	}
+	if len(got) != 1 || got[0].Requested != "gemini-4-neon-high" || got[0].Model != "gemini-4-neon" {
+		t.Fatalf("got=%+v, want Requested=gemini-4-neon-high Model=gemini-4-neon", got)
 	}
 }

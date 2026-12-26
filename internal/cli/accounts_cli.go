@@ -31,7 +31,7 @@ func accountsCmd(args []string) error {
 	if len(args) > 1 && args[1] == "discovery" {
 		return accountsDiscoveryCmd(args[2:])
 	}
-	const usage = "usage: blackpie accounts [claude|codex|grok|copilot|gemini|antigravity|zed|factory|mimo|<plugin>] [--json] | blackpie accounts add <claude|codex|gemini|antigravity|zed|factory|mimo|<plugin>> | blackpie accounts add copilot [--host <name>.ghe.com] | blackpie accounts import <codex|claude|antigravity|factory> <file>... [--yes] | blackpie accounts refresh [--json] | blackpie accounts checkin [--json] | blackpie accounts switch|forget <claude|codex|gemini|antigravity|zed|factory|mimo|<plugin>> <email> | blackpie accounts switch <claude|codex> next | blackpie accounts switch|forget copilot <login>[@<name>.ghe.com] [--host <name>.ghe.com] | blackpie accounts project <gemini|antigravity> <email> <gcp-project-id> | blackpie accounts alias <agent|<plugin>> <email> [<name>|--clear] | blackpie accounts switch-only <codex|claude> [on|off]"
+	const usage = "usage: blackpie accounts [claude|codex|grok|copilot|gemini|antigravity|zed|factory|mimo|<plugin>] [--json] | blackpie accounts add <claude|codex|gemini|antigravity|zed|factory|mimo|<plugin>> | blackpie accounts add copilot [--host <name>.ghe.com] | blackpie accounts import <codex|claude|antigravity|factory> <file>... [--yes] | blackpie accounts import codex <file>... --access-only [--yes] | blackpie accounts access-only codex <email> [on|off] | blackpie accounts refresh [--json] | blackpie accounts checkin [--json] | blackpie accounts switch|forget <claude|codex|gemini|antigravity|zed|factory|mimo|<plugin>> <email> | blackpie accounts switch <claude|codex> next | blackpie accounts switch|forget copilot <login>[@<name>.ghe.com] [--host <name>.ghe.com] | blackpie accounts project <gemini|antigravity> <email> <gcp-project-id> | blackpie accounts alias <agent|<plugin>> <email> [<name>|--clear] | blackpie accounts switch-only <codex|claude> [on|off]"
 	agentID := func(s string) (string, error) {
 		switch strings.ToLower(s) {
 		case "claude", "cc":
@@ -119,6 +119,9 @@ func accountsCmd(args []string) error {
 	}
 	if len(args) > 1 && args[1] == "import" {
 		return importAccounts(args[2:])
+	}
+	if len(args) > 1 && args[1] == "access-only" {
+		return accessOnlyCmd(args[2:])
 	}
 	if len(args) > 1 && args[1] == "refresh" {
 		return refreshAccounts(len(args) > 2 && args[2] == "--json")
@@ -212,11 +215,19 @@ func accountsCmd(args []string) error {
 			printMoved(moved)
 			return nil
 		}
+		began := time.Now()
 		if err := provider.SwitchLogin(id, args[3]); err != nil {
 			return err
 		}
 		if _, plug := provider.PluginOf(id); plug || id == "gemini" || id == "antigravity" || id == "copilot" {
 			fmt.Println(green.Render("✓"), "blackpie now uses", args[3], "for", id)
+			if newAgy, ok := provider.AgyUnifiedMissing(args[3], began); ok && id == "antigravity" {
+				stays := "the Antigravity app stays"
+				if newAgy {
+					stays = "agy 1.5.30 and later and the Antigravity app stay"
+				}
+				fmt.Println(" ", muted.Render(args[3]+" has no unified sign-in in blackpie: "+stays+" on the account they had until you sign in to "+args[3]+" once in agy or the Antigravity app, and blackpie keeps it"))
+			}
 			return nil
 		}
 		if id == "codex" && provider.CodexNoAccount != nil && provider.CodexNoAccount() {
@@ -377,7 +388,7 @@ func accountRows(ls []provider.Login, now time.Time) []accountRow {
 			// a pool's own windows stand in for the models' drawing on it,
 			// as the usage page shows them
 			for _, w := range provider.PooledWindows(q.Windows) {
-				s := quotaSpan{Name: w.Name, Used: w.Used, Remaining: max(0, 100-w.Used), ResetsAt: w.ResetsAt, Display: w.Display, Text: w.Text, Pool: w.Pool, Unit: w.Unit, Balance: w.Balance}
+				s := quotaSpan{Name: w.Name, Used: w.Used, Remaining: max(0, 100-w.Used), ResetsAt: w.ResetsAt, NotReadSince: w.NotReadSince, Display: w.Display, Text: w.Text, Pool: w.Pool, Unit: w.Unit, Balance: w.Balance}
 				if s.ResetsAt == nil && w.ResetSecs > 0 {
 					t := now.Add(time.Duration(w.ResetSecs) * time.Second)
 					s.ResetsAt = &t
@@ -397,6 +408,11 @@ func quotaCell(w quotaSpan, now time.Time) string {
 		// no cap is not 0% of one: a remote blackpie's gateway key held to
 		// no limit (#1547) read "Limit 0%"
 		return name + " unlimited"
+	}
+	if w.NotReadSince != nil {
+		// started again since the reading kept for it: unknown, not 0%
+		// (plugins#1923)
+		return name + " " + muted.Render("reset "+w.NotReadSince.Local().Format("Jan 2 15:04")+", not read since")
 	}
 	cell := fmt.Sprintf("%s %.0f%%", name, w.Used)
 	if w.Balance != nil {
@@ -430,7 +446,9 @@ func quotaReadingCell(at, readAt *time.Time, ws []quotaSpan) string {
 		return ""
 	}
 	cell := "  " + muted.Render("as of "+at.Local().Format("Jan 2 15:04")+" (cached)")
-	if slices.ContainsFunc(ws, func(w quotaSpan) bool { return w.ResetsAt != nil && !w.ResetsAt.After(time.Now()) }) {
+	if slices.ContainsFunc(ws, func(w quotaSpan) bool {
+		return w.NotReadSince != nil || w.ResetsAt != nil && !w.ResetsAt.After(time.Now())
+	}) {
 		cell += muted.Render(" · expired window; current allowance unknown")
 	}
 	return cell
@@ -554,7 +572,7 @@ func addAccount(agentID string) error {
 }
 
 // importUsage is how `blackpie accounts import` is run.
-const importUsage = "usage: blackpie accounts import <codex|claude|antigravity|factory> <file>... [--yes]"
+const importUsage = "usage: blackpie accounts import <codex|claude|antigravity|factory> <file>... [--yes] | blackpie accounts import codex <file>... --access-only [--yes]"
 
 // importAccounts: `blackpie accounts import <agent> <file>... [--yes]` brings
 // in accounts from other tools' files, as the window's "Import accounts from
@@ -567,12 +585,14 @@ const importUsage = "usage: blackpie accounts import <codex|claude|antigravity|f
 // read. What importing does to the tool the file came from is said first,
 // and nothing is imported until that is agreed to (--yes agrees).
 func importAccounts(args []string) error {
-	yes := false
+	yes, accessOnly := false, false
 	var rest []string
 	for _, a := range args {
 		switch a {
 		case "--yes", "-y":
 			yes = true
+		case "--access-only":
+			accessOnly = true
 		default:
 			rest = append(rest, a)
 		}
@@ -593,6 +613,9 @@ func importAccounts(args []string) error {
 	default:
 		return fmt.Errorf("%q: accounts can be imported for codex, claude, antigravity and factory\n%s", rest[0], importUsage)
 	}
+	if accessOnly && id != "codex" {
+		return fmt.Errorf("only ChatGPT accounts can be kept access token only\n%s", importUsage)
+	}
 	paths := rest[1:]
 	files := make([]string, len(paths))
 	for i, p := range paths {
@@ -612,16 +635,20 @@ func importAccounts(args []string) error {
 		files[i] = string(b)
 	}
 	var say []string
-	switch id {
-	case "codex":
+	switch {
+	case accessOnly:
+		say = []string{"Each account is kept with the access token the file has, and blackpie never renews its sign-in: the tool it came from (Codex CLI on another computer, codexbar, CLIProxyAPI) stays signed in.",
+			"When its access token runs out (about ten days after that sign-in was last renewed), blackpie stops using the account until it is imported again.",
+			"The files are only read, never changed."}
+	case id == "codex":
 		say = []string{"Each account's sign-in is refreshed with ChatGPT before it is added, as signing in does.",
 			"That spends the file's sign-in: the tool it came from (Codex CLI on another computer, codexbar, Cockpit Tools, CLIProxyAPI) is signed out of that account and has to sign in again. From then on the account is blackpie's.",
 			"The files are only read, never changed. An account blackpie holds already is left as it is."}
-	case "claude":
+	case id == "claude":
 		say = []string{provider.ClaudeRisk,
 			"Each account is kept as the file has it. Claude Code renews its sign-in the first time it uses it, and the file's copy then stops working: the tool it came from has to sign in again.",
 			"The files are only read, never changed."}
-	case "antigravity":
+	case id == "antigravity":
 		say = []string{provider.AntigravityRisk, "Each account's sign-in is refreshed with Google before it is added."}
 	}
 	for _, s := range say {
@@ -643,6 +670,10 @@ func importAccounts(args []string) error {
 	var err error
 	switch id {
 	case "codex", "claude":
+		if accessOnly {
+			res, err = provider.ImportCodexAccessOnly(ctx, files)
+			break
+		}
 		res, err = provider.ImportLogins(ctx, id, files)
 	case "antigravity":
 		res, err = provider.ImportGoogleAccounts(ctx, id, files)
@@ -909,6 +940,51 @@ func accountNamed(agent, user string) (string, error) {
 		return "", fmt.Errorf("no saved %s accounts · add one: blackpie accounts add %s", agent, agent)
 	}
 	return "", fmt.Errorf("no saved %s account %q · its accounts: %q", agent, user, names)
+}
+
+// accessOnlyCmd is `blackpie accounts access-only codex <email> [on|off]`:
+// a saved ChatGPT account kept access token only (EastonXvii on X), so
+// blackpie never renews its sign-in and another computer signed in to it
+// stays signed in. With no on or off it says which it is.
+func accessOnlyCmd(args []string) error {
+	const usage = "usage: blackpie accounts access-only codex <email> [on|off]"
+	if len(args) < 2 || len(args) > 3 || !strings.EqualFold(args[0], "codex") {
+		return fmt.Errorf("%s", usage)
+	}
+	user, err := accountNamed("codex", args[1])
+	if err != nil {
+		return err
+	}
+	if len(args) == 2 {
+		for _, l := range provider.Logins("codex") {
+			if l.User == user {
+				if l.AccessOnly {
+					fmt.Println("on · blackpie uses its access token and never renews its sign-in")
+				} else {
+					fmt.Println("off · blackpie renews its sign-in as it runs out")
+				}
+				return nil
+			}
+		}
+		return fmt.Errorf("no saved codex account %q", user)
+	}
+	var on bool
+	switch strings.ToLower(args[2]) {
+	case "on":
+		on = true
+	case "off":
+	default:
+		return fmt.Errorf("%s", usage)
+	}
+	if err := provider.SetLoginAccessOnly("codex", user, on); err != nil {
+		return err
+	}
+	if on {
+		fmt.Println(green.Render("✓"), user, "is kept access token only: blackpie never renews its sign-in, and stops using it once its access token runs out")
+	} else {
+		fmt.Println(green.Render("✓"), "blackpie renews", user+"'s sign-in again; the place it came from is signed out of it at the next renewal")
+	}
+	return nil
 }
 
 // switchOnlyCmd is `blackpie accounts switch-only <codex|claude> [on|off]`:

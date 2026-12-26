@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"log"
 	"net"
+	"net/netip"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -23,6 +24,7 @@ import (
 	"github.com/hmjz100/blackpie/internal/edit"
 	"github.com/hmjz100/blackpie/internal/gateway"
 	"github.com/hmjz100/blackpie/internal/lastgood"
+	"github.com/hmjz100/blackpie/internal/netguard"
 	"github.com/hmjz100/blackpie/internal/proc"
 	"github.com/hmjz100/blackpie/internal/provider"
 	"github.com/hmjz100/blackpie/internal/sessions"
@@ -49,6 +51,7 @@ import (
 type place struct {
 	home  string
 	id    string              // the agent's id when not its own: its stash keys go under it
+	dir   string              // explicit config dir when not default (e.g. CLAUDE_CONFIG_DIR)
 	spell func(string) string // a path under home as the agent names it; nil: as is
 	sys   func(string) string // a path of the agent's system (/etc/…) as blackpie opens it; nil: as is
 	base  func() string       // the gateway's URL from the agent; nil: gateway.URL
@@ -66,6 +69,8 @@ type place struct {
 	// chmod takes the group's and others' bits off a file under home, where
 	// blackpie's own mode doesn't hold (a distro's: see ownerOnly); nil: here
 	chmod func(string) error
+	// wsl is the distro this place lives in; nil on this machine.
+	wsl *distro
 }
 
 func here(home string) place { return place{home: home} }
@@ -117,6 +122,9 @@ func (p place) codexHome() string {
 // this machine (appdir.ClaudeDir), ~/.claude in a distro, whose variables
 // blackpie can't read.
 func (p place) claudeDir() string {
+	if p.dir != "" {
+		return p.dir
+	}
 	if p.spell != nil {
 		return p.join(".claude")
 	}
@@ -378,7 +386,19 @@ func (d distro) base() string {
 	if d.Mirrored || d.Gateway == "" {
 		return gateway.URL()
 	}
-	return "http://" + net.JoinHostPort(d.Gateway, gateway.Port())
+	return "http://" + net.JoinHostPort(d.host(), gateway.Port())
+}
+
+// host is Windows as the distro reaches it: Gateway, or under NAT the WSL
+// via (gateway.WSLVia) where a firewall keeps WSL off Gateway (wslFindVia).
+func (d distro) host() string {
+	if d.Gateway == "" || d.Net == "bridged" || wslrun.HostLoopback(d.Net) || !gateway.OnWSLNet(d.Gateway) {
+		return d.Gateway
+	}
+	if v := gateway.WSLVia(); len(v) > 0 {
+		return v[0].String()
+	}
+	return d.Gateway
 }
 
 func (d distro) place(id string) place {
@@ -390,7 +410,7 @@ func (d distro) place(id string) place {
 		kind = k
 	}
 	return place{home: d.local(d.Home), id: id, spell: d.native, sys: d.local, base: d.base, cold: !d.Running, version: d.Versions[kind],
-		reach: d.open, unreached: new(error), chmod: d.chmod}
+		reach: d.open, unreached: new(error), chmod: d.chmod, wsl: &d}
 }
 
 // chmod takes the group's and others' bits off local, a file in the distro
@@ -415,11 +435,20 @@ type wslKind struct {
 	// dir, under $HOME, and bin, on its PATH: either says it is there; ""
 	// for one that says nothing (a folder other tools keep too)
 	dir, bin string
-	in       func(place) *Agent // the agent at a place, as on this machine
-	restart  notice             // advice after a change, when mirrored; "" none
+	// file, under $HOME, is an executable that says it is there, a glob
+	// for its version's folder ("" none): one that isn't the distro's
+	// command, but another system's (the Antigravity app's language
+	// server, which the app on Windows puts there)
+	file    string
+	in      func(place) *Agent // the agent at a place, as on this machine
+	restart notice             // advice after a change, when mirrored; "" none
 	// restartAt, when set, is restart's choice at a place (kimi-cli or Kimi
 	// Code 2.x, told by the folder there)
 	restartAt func(place) notice
+	// installed, under $HOME, is where its installer puts bin, looked at
+	// before the distro's PATH: a command another tool has the name of,
+	// which may come first there ("" none)
+	installed string
 	// version: the probe asks the distro's own bin its version (--version),
 	// for an agent whose config depends on it
 	version bool
@@ -494,6 +523,17 @@ var wslKinds = []wslKind{
 			if key == "model" {
 				return func(cur map[string]string) []Option {
 					return withVia(ownOptions("", cur["model"]), "prime-agent", blackpieID+"/")
+				}
+			}
+			return nil
+		}},
+	// Feynman, Pi's files in ~/.feynman/agent: the distro's FEYNMAN_HOME
+	// that moves it isn't read
+	{id: "feynman", name: "Feynman", dir: ".feynman/agent", bin: "feynman", in: feynmanIn,
+		asleep: func(key string) func(map[string]string) []Option {
+			if key == "model" {
+				return func(cur map[string]string) []Option {
+					return withVia(ownOptions("", cur["model"]), "feynman", blackpieID+"/")
 				}
 			}
 			return nil
@@ -623,8 +663,13 @@ var wslKinds = []wslKind{
 				return withVia(group("Droid", own), "droid", blackpieID+"/")
 			}
 		}},
-	// no bin: fx is also the JSON viewer's name
-	{id: "fx", name: "fx", dir: ".fx", in: fxIn,
+	// fx by its folder, or before its first start by a command that says a
+	// 0.x version: fx is also the JSON viewer's name (30 on). Its
+	// installer's ~/.local/bin/fx is asked before the one on PATH, as on
+	// this machine (fxVersion); the version says whether it takes each
+	// model's reasoning levels (#6636).
+	{id: "fx", name: "fx", dir: ".fx", bin: "fx", installed: ".local/bin/fx", in: fxIn, version: true,
+		accept:  func(d distro) bool { return d.Has["dir:.fx"] || strings.HasPrefix(d.Versions["fx"], "0.") },
 		restart: newNotice("{agent} in WSL {distro} reads its settings at start-up — restart open fx sessions to use this.")},
 	{id: "commandcode", name: "Command Code", dir: ".commandcode", bin: "command-code", in: commandCodeIn,
 		restart: newNotice("{agent} in WSL {distro} wants its own sign-in there (cmd login) even for models through blackpie, and reads its settings at start-up — restart open Command Code sessions to use this.")},
@@ -740,6 +785,27 @@ var wslKinds = []wslKind{
 				return withVia(group("Antigravity CLI", own), "agy", blackpieID+"/")
 			}
 		}},
+	// the Antigravity app in WSL mode (2.30 on): the app stays on
+	// Windows and runs its language server in the distro, which reads
+	// the gateway in the distro's ~/.gemini/config/config.json
+	// (antigravityIn). Found by that server, which the app installs at
+	// $HOME/.antigravity-server/bin/<version>/language_server (its
+	// dist/wsl.js, 2.35.1): ~/.gemini is agy's and Gemini CLI's too, and
+	// ~/.antigravity-server alone may be Antigravity IDE's remote server
+	{id: "antigravity", name: "Antigravity", file: ".antigravity-server/bin/*/language_server", in: antigravityIn,
+		restart: newNotice("{agent} in WSL {distro} reads its gateway as its language server starts there — restart Antigravity, still in WSL mode, to use blackpie's models."),
+		asleep: func(key string) func(map[string]string) []Option {
+			if key != "effort" {
+				return nil
+			}
+			// the live one's asks the distro's files whether it is wired
+			return func(cur map[string]string) []Option {
+				if !prefixed(cur["model"]) {
+					return nil
+				}
+				return pickedEfforts("antigravity")
+			}
+		}},
 	// Block's goose, by its folder alone: a goose command may be pressly's
 	// database migration tool
 	{id: "goose", name: "Goose", dir: ".config/goose", in: func(at place) *Agent { return gooseIn(at, at.join(".config")) },
@@ -756,6 +822,13 @@ var wslKinds = []wslKind{
 	// there isn't read; its server reads the file again as it changes
 	{id: "penguin", name: "PenguinHarness", dir: ".penguin", bin: "penguin", in: penguinIn,
 		asleep: wslOwnAsleep("penguin", "model")},
+	// OpenClaw's ~/.openclaw in the distro (EKvan on Discord): its
+	// OPENCLAW_HOME, OPENCLAW_STATE_DIR, OPENCLAW_PROFILE and
+	// OPENCLAW_CONFIG_PATH there aren't read. Its gateway reads
+	// openclaw.json again as it changes, so nothing restarts; its live
+	// options read blackpie's memory alone, so a stopped distro's are those.
+	{id: "openclaw", name: "OpenClaw", dir: ".openclaw", bin: "openclaw", in: openClawAt,
+		restart: newNotice("{agent} in WSL {distro} takes this up without a restart. A chat that already has a model keeps it: send /model default in that chat to move it onto this one.")},
 	{id: "reasonix", name: "Reasonix", bin: "reasonix", in: reasonixIn, version: true,
 		accept: func(d distro) bool {
 			v := d.Versions["reasonix"]
@@ -809,7 +882,7 @@ func (k wslKind) found(d distro) bool {
 	if k.accept != nil && !k.accept(d) {
 		return false
 	}
-	return k.dir != "" && d.Has["dir:"+k.dir] || k.bin != "" && d.Has["bin:"+k.bin]
+	return k.dir != "" && d.Has["dir:"+k.dir] || k.bin != "" && d.Has["bin:"+k.bin] || k.file != "" && d.Has["file:"+k.file]
 }
 
 // memo is the key a field of the agent is kept under in distro.Values:
@@ -832,8 +905,12 @@ func wslFound(d distro) bool {
 }
 
 // wslKept is whether blackpie keeps a distro it probed: one of wslKinds is
-// there, or the Copilot CLI's folder, whose sign-in it reads (#723).
-func wslKept(d distro) bool { return wslFound(d) || d.Has["dir:"+wslCopilotDir] }
+// there, or the Copilot CLI's folder, whose sign-in it reads (#723), or
+// the Antigravity app's data, whose sessions it reads.
+func wslKept(d distro) bool {
+	return wslFound(d) || d.Has["dir:"+wslCopilotDir] ||
+		slices.ContainsFunc(wslAntigravityDirs, func(dir string) bool { return d.Has["dir:"+dir] })
+}
 
 // ListsFor is whose model lists an agent's are (provider.CatalogFor): its
 // own id's, or, for one in a WSL distro, its Windows twin's (claude for
@@ -887,6 +964,18 @@ func wslAgent(k wslKind, d distro) *Agent {
 				return true // stopped since: never started to be asked
 			}
 			ok, told := wslReach(d.Name, base)
+			if (told && !ok || !wslViaFits(hostname(base))) && d.Gateway != "" && d.Net != "bridged" && gateway.OnWSLNet(base) {
+				// shut from WSL: another of Windows' addresses may answer;
+				// or on a via an older blackpie took that is never one
+				// (wslViaFits), answering or not: back on the WSL network
+				if wslFindVia(d, base) {
+					ok, told = true, true // asked again, it answered
+				}
+			} else if ok && told && wslOnVia(d, base) {
+				// on a via that answers: the WSL network's address may
+				// answer again, and is taken back when it does
+				wslViaBack(d)
+			}
 			return ok || !told // can't tell: taken as answering
 		})
 	}
@@ -1127,7 +1216,8 @@ func wslAgentsOf(ds []distro) []*Agent {
 	return out
 }
 
-// wslHomes are the distros agents (or the Copilot CLI's folder, wslKept)
+// wslHomes are the distros agents (or the Copilot CLI's folder, or the
+// Antigravity app's data, wslKept)
 // were found in, each user's home as blackpie
 // opens it, for internal/sessions to read their sessions in; none off
 // Windows. A stopped distro's is its home as last probed.
@@ -1135,8 +1225,12 @@ func wslHomes() []sessions.WSLHome {
 	if !wslLooks() {
 		return nil
 	}
+	return wslHomesOf(wslDistros())
+}
+
+func wslHomesOf(ds []distro) []sessions.WSLHome {
 	var out []sessions.WSLHome
-	for _, d := range wslDistros() {
+	for _, d := range ds {
 		if d.Root == "" || d.Home == "" {
 			continue
 		}
@@ -1156,13 +1250,27 @@ func wslHomes() []sessions.WSLHome {
 // so a distro that has only it is kept as one agents are found in (#723).
 const wslCopilotDir = ".copilot"
 
+// wslAntigravityDirs are the Antigravity app's data folders under a
+// distro's $HOME. Connected to a WSL distro, the Windows app runs its
+// language server there, which keeps the conversations in the distro's
+// ~/.gemini/antigravity, not Windows' (@guyng35955 on X: no usage for
+// Antigravity connected to WSL Ubuntu). The agent row goes by the server
+// itself (wslKinds); these are sessions blackpie reads (sessions.wslAgents),
+// there after the server is gone too, so a distro that has only them is
+// kept as one agents are found in.
+var wslAntigravityDirs = []string{".gemini/antigravity", ".gemini/antigravity-insiders"}
+
 // copilotWSLDirs are the Copilot CLI's folders, as blackpie opens them (where
 // a link leads, #4502), in the running distros it was found in, for
 // provider to read its sign-in in; none off Windows. A stopped distro is
-// left out: reading it would start it.
+// left out: reading it would start it. It is asked on a request's path
+// (provider's accounts), so it waits for WSL at most wslRunningWait.
 func copilotWSLDirs() []string {
+	if !wslLooks() {
+		return nil
+	}
 	var out []string
-	for _, h := range wslHomes() {
+	for _, h := range wslHomesOf(wslDistrosWithin(wslRunningWait)) {
 		if h.Running && wslHasCopilot(h.Distro) {
 			out = append(out, h.Open(filepath.Join(h.Home, wslCopilotDir)))
 		}
@@ -1205,8 +1313,7 @@ const (
 	// which would start it again (TJHHHH on Discord)
 	wslRunningAge = 3 * time.Second
 	// wslRunningFailedAge is how long wsl.exe failing to say is kept: each
-	// ask that times out holds wsl's lock, and so the GUI, for 10s, and
-	// leaves a wsl.exe behind (#2341)
+	// ask that times out takes 10s and leaves a wsl.exe behind (#2341)
 	wslRunningFailedAge = 30 * time.Second
 )
 
@@ -1272,12 +1379,34 @@ var wslRun = func(timeout time.Duration, args ...string) ([]byte, error) {
 	return cmd.Output()
 }
 
-// wslRoot is where blackpie opens a running distro's / from; a var for tests.
+// wslRootWait is how long wslRoot waits for Windows to open a distro's
+// /: a stat of WSL's file share can't be cancelled, and hangs while WSL
+// does. A var for tests.
+var wslRootWait = 5 * time.Second
+
+// wslStat is os.Stat, for wslRoot; a var for tests.
+var wslStat = os.Stat
+
+// wslRoot is where blackpie opens a running distro's / from, "" when
+// Windows didn't open it within wslRootWait (the probe failed, and is
+// tried again in wslRetryAge); a var for tests.
 var wslRoot = func(name string) string {
-	if _, err := os.Stat(`\\wsl.localhost\` + name + `\`); err == nil {
-		return `\\wsl.localhost\` + name
+	ok, stat := make(chan bool, 1), wslStat
+	go func() {
+		_, err := stat(`\\wsl.localhost\` + name + `\`)
+		ok <- err == nil
+	}()
+	t := time.NewTimer(wslRootWait)
+	defer t.Stop()
+	select {
+	case found := <-ok:
+		if found {
+			return `\\wsl.localhost\` + name
+		}
+		return `\\wsl$\` + name // before Windows 11 / WSL 0.50
+	case <-t.C:
+		return ""
 	}
-	return `\\wsl$\` + name // before Windows 11 / WSL 0.50
 }
 
 // wslHungPath, while recent, says a wsl.exe listing timed out: each
@@ -1306,39 +1435,48 @@ func wslHung(hung bool) {
 
 func wslStatePath() string { return filepath.Join(filepath.Dir(provider.Path()), "wsl.json") }
 
-func wslDistros() []distro {
+// wslRefreshMu is held by the one refresh of what blackpie knows of WSL
+// (wslRefresh) at a time. wsl.exe and the distros' files are asked while
+// it is held, never under wsl's own lock: that is taken only to read and
+// write what they said. A probe, a listing or an open of a distro's /
+// that hangs held wsl's lock before, so the GUI listing agents, a
+// request's stand-in and Copilot's sign-in all waited on a hung wsl.exe,
+// and the gateway sent 504s after 30s (vsoullai on X, #6167).
+var wslRefreshMu sync.Mutex
+
+// wslRefresh lists the distros again when the list is older than
+// wslListAge, asks which run, and probes the running ones not probed yet.
+func wslRefresh() {
+	wslRefreshMu.Lock()
+	defer wslRefreshMu.Unlock()
 	wsl.Lock()
-	defer wsl.Unlock()
-	if wsl.seen == nil {
-		wsl.seen, wsl.probed, wsl.failed = map[string]*distro{}, map[string]bool{}, map[string]time.Time{}
-		if b, err := os.ReadFile(wslStatePath()); err == nil {
-			json.Unmarshal(b, &wsl.seen)
-		}
-		wslForgetOldBins()
-	}
-	if time.Since(wsl.at) > wslListAge {
-		if wsl.at.IsZero() && wslHungLately() {
-			// another blackpie waited out a hung wsl.exe moments ago: a
-			// command doesn't wait 10s more (this one lists again in a minute)
-			wsl.names, wsl.listed = nil, false
-		} else {
+	wslLoadLocked()
+	list := time.Since(wsl.at) > wslListAge
+	// another blackpie waited out a hung wsl.exe moments ago: a command
+	// doesn't wait 10s more (this one lists again in a minute)
+	skip := list && wsl.at.IsZero() && wslHungLately()
+	wsl.Unlock()
+	if list {
+		var names []string
+		var listed bool
+		if !skip {
 			start := time.Now()
-			wsl.names, wsl.listed = wslList("-l", "-q")
-			wslHung(!wsl.listed && time.Since(start) >= wslHungAfter)
+			names, listed = wslList("-l", "-q")
+			wslHung(!listed && time.Since(start) >= wslHungAfter)
 		}
-		wsl.at = time.Now()
-		if !wsl.listed || len(wsl.names) == 0 {
+		wsl.Lock()
+		wsl.names, wsl.listed, wsl.at = names, listed, time.Now()
+		if !listed || len(names) == 0 {
 			// none to run: a wsl.exe that couldn't list them isn't asked
-			// again which run, another timeout under the lock the GUI waits on
-			wsl.running, wsl.runOK, wsl.runAt = map[string]bool{}, wsl.listed, time.Now()
+			// again which run
+			wsl.running, wsl.runOK, wsl.runAt = map[string]bool{}, listed, time.Now()
 		}
+		wsl.Unlock()
 	}
-	wslRunningLocked()
-	installed := map[string]bool{}
-	cfg := wslConfig()
-	var out []distro
+	wslRunningWithin(-1)
+	wsl.Lock()
+	var probe []string
 	for _, n := range wsl.names {
-		installed[n] = true
 		// a distro that stopped is probed again once it runs: WSL may have
 		// been restarted meanwhile in another networking mode
 		if !wsl.running[n] {
@@ -1346,41 +1484,126 @@ func wslDistros() []distro {
 		}
 		if wsl.running[n] && !wsl.probed[n] {
 			if t, ok := wsl.failed[n]; !ok || time.Since(t) > wslRetryAge {
-				if d := wslProbe(n); d == nil {
-					wsl.failed[n] = time.Now()
-				} else {
-					wsl.probed[n] = true
-					if wslKept(*d) {
-						if old := wsl.seen[n]; old != nil {
-							d.Values = old.Values
-							d.Was = wslWas(old.Was, old.Gateway, d.Gateway)
-						}
-						wsl.seen[n] = d
-					} else {
-						delete(wsl.seen, n)
-					}
-					wsl.dirty = true
-				}
+				probe = append(probe, n)
 			}
 		}
+	}
+	wsl.Unlock()
+	for _, n := range probe {
+		d := wslProbe(n)
+		wsl.Lock()
+		if d == nil {
+			wsl.failed[n] = time.Now()
+		} else {
+			wsl.probed[n] = true
+			if wslKept(*d) {
+				if old := wsl.seen[n]; old != nil {
+					d.Values = old.Values
+					d.Was = wslWas(old.Was, old.Gateway, d.Gateway)
+				}
+				wsl.seen[n] = d
+			} else {
+				delete(wsl.seen, n)
+			}
+			wsl.dirty = true
+		}
+		wsl.Unlock()
+	}
+	wsl.Lock()
+	defer wsl.Unlock()
+	// an unregistered distro is forgotten
+	if wsl.listed {
+		installed := map[string]bool{}
+		for _, n := range wsl.names {
+			installed[n] = true
+		}
+		for n := range wsl.seen {
+			if !installed[n] {
+				delete(wsl.seen, n)
+				wsl.dirty = true
+			}
+		}
+	}
+	wslSaveLocked()
+}
+
+// wslLoadLocked reads wsl.json the first time it is wanted.
+func wslLoadLocked() {
+	if wsl.seen != nil {
+		return
+	}
+	wsl.seen, wsl.probed, wsl.failed = map[string]*distro{}, map[string]bool{}, map[string]time.Time{}
+	if b, err := os.ReadFile(wslStatePath()); err == nil {
+		json.Unmarshal(b, &wsl.seen)
+	}
+	wslForgetOldBins()
+}
+
+// wslDistros are the distros agents were found in, after a refresh
+// (wslRefresh), which this waits for: for the GUI and what runs in the
+// background. A request's path takes wslDistrosWithin.
+func wslDistros() []distro {
+	wslRefresh()
+	return wslKnown()
+}
+
+// wslBg is the refresh wslDistrosWithin started, while it runs.
+var wslBg struct {
+	sync.Mutex
+	done chan struct{}
+}
+
+// wslDistrosWithin is wslDistros waiting at most wait for the refresh,
+// one at a time in the background: what is known then is answered, and
+// a distro whose running wsl.exe hasn't said in time is taken as stopped.
+func wslDistrosWithin(wait time.Duration) []distro {
+	wslBg.Lock()
+	if wslBg.done == nil {
+		done := make(chan struct{})
+		wslBg.done = done
+		go func() {
+			wslRefresh()
+			wslBg.Lock()
+			wslBg.done = nil
+			wslBg.Unlock()
+			close(done)
+		}()
+	}
+	done := wslBg.done
+	wslBg.Unlock()
+	t := time.NewTimer(wait)
+	defer t.Stop()
+	select {
+	case <-done:
+	case <-t.C:
+	}
+	return wslKnown()
+}
+
+// wslKnown are the distros as last refreshed, each with whether it runs:
+// none does while wsl.exe is being asked and its last answer is older
+// than wslRunningAge.
+func wslKnown() []distro {
+	asking := wslRunAsking()
+	cfg := wslConfig()
+	wsl.Lock()
+	wslLoadLocked()
+	known := !asking || wslRunFreshLocked()
+	var out []distro
+	for _, n := range wsl.names {
 		d := wsl.seen[n]
 		if d == nil {
 			continue
 		}
 		c := *d
-		c.Running = wsl.running[n]
+		c.Running = known && wsl.running[n]
 		c.up = func() bool { return wslUp(n) }
-		c.mirror(cfg)
 		out = append(out, c)
 	}
-	// an unregistered distro is forgotten
-	for n := range wsl.seen {
-		if wsl.listed && !installed[n] {
-			delete(wsl.seen, n)
-			wsl.dirty = true
-		}
+	wsl.Unlock()
+	for i := range out {
+		out[i].mirror(cfg)
 	}
-	wslSaveLocked()
 	return out
 }
 
@@ -1423,25 +1646,86 @@ func wslForgetOldBins() {
 	}
 }
 
-// wslRunningLocked lists the running distros again (wsl.exe -l --running,
-// which starts none) when the last list is older than wslRunningAge. When
-// wsl.exe can't say, none is taken to run: a distro is never opened on a
-// guess.
-func wslRunningLocked() {
+// wslRunAsk is the wsl.exe -l --running in flight, and when it started.
+// It is asked outside wsl's lock, once at a time however many wait on it.
+var wslRunAsk struct {
+	sync.Mutex
+	done  chan struct{}
+	start time.Time
+}
+
+// wslRunningWait is how long what reads a distro's files waits for
+// wsl.exe to say which run, from when it was asked: one that hangs is
+// taken as running none, and a stand-in, a request's or Copilot's
+// sign-in, goes without the distro's files rather than waiting out its
+// 10s (vsoullai on X, #6167). A var for tests.
+var wslRunningWait = 2 * time.Second
+
+// wslRunFreshLocked is whether which distros run is as wsl.exe said at
+// most wslRunningAge ago (wslRunningFailedAge when it couldn't say).
+func wslRunFreshLocked() bool {
 	age := wslRunningAge
 	if !wsl.runOK {
 		age = wslRunningFailedAge
 	}
-	if !wsl.runAt.IsZero() && time.Since(wsl.runAt) <= age {
-		return
+	return !wsl.runAt.IsZero() && time.Since(wsl.runAt) <= age
+}
+
+// wslRunAsking is whether wsl.exe is being asked which distros run.
+func wslRunAsking() bool {
+	wslRunAsk.Lock()
+	defer wslRunAsk.Unlock()
+	return wslRunAsk.done != nil
+}
+
+// wslRunningWithin lists the running distros again (wsl.exe -l
+// --running, which starts none) when the last list is older than
+// wslRunningAge, and waits for the answer at most wait from when it was
+// asked (a negative wait: until wsl.exe answers or times out). false:
+// wsl.exe hasn't said in time, and none is to be taken to run. When
+// wsl.exe can't say, none is taken to run either: a distro is never
+// opened on a guess. Never called under wsl's lock.
+func wslRunningWithin(wait time.Duration) bool {
+	wsl.Lock()
+	fresh := wslRunFreshLocked()
+	wsl.Unlock()
+	if fresh {
+		return true
 	}
-	run, ok := wslList("-l", "--running", "-q")
-	wsl.runOK = ok
-	wsl.running = map[string]bool{}
-	for _, n := range run {
-		wsl.running[n] = true
+	wslRunAsk.Lock()
+	if wslRunAsk.done == nil {
+		done := make(chan struct{})
+		wslRunAsk.done, wslRunAsk.start = done, time.Now()
+		go func() {
+			run, ok := wslList("-l", "--running", "-q")
+			wsl.Lock()
+			wsl.runOK = ok
+			wsl.running = map[string]bool{}
+			for _, n := range run {
+				wsl.running[n] = true
+			}
+			wsl.runAt = time.Now()
+			wsl.Unlock()
+			wslRunAsk.Lock()
+			wslRunAsk.done = nil
+			wslRunAsk.Unlock()
+			close(done)
+		}()
 	}
-	wsl.runAt = time.Now()
+	done, start := wslRunAsk.done, wslRunAsk.start
+	wslRunAsk.Unlock()
+	if wait < 0 {
+		<-done
+		return true
+	}
+	t := time.NewTimer(time.Until(start.Add(wait)))
+	defer t.Stop()
+	select {
+	case <-done:
+		return true
+	case <-t.C:
+		return false
+	}
 }
 
 // wslUp is whether distro runs, as wsl.exe said at most wslRunningAge ago:
@@ -1449,9 +1733,11 @@ func wslRunningLocked() {
 // catalog synced, requests counted, sessions listed) asks it first, so a
 // distro stopped since its agent was made isn't started again.
 func wslUp(distro string) bool {
+	if !wslRunningWithin(wslRunningWait) {
+		return false
+	}
 	wsl.Lock()
 	defer wsl.Unlock()
-	wslRunningLocked()
 	return wsl.running[distro]
 }
 
@@ -1524,11 +1810,13 @@ func wslLastSeen(name, key string) string {
 
 // wslReady are the distros running now that the probe found kind in, each
 // with its mirrored networking settled, ready for a read of its files.
-// Only blackpie's memory of them and which run (wslRunningLocked) are
+// Only blackpie's memory of them and which run (wslRunningWithin) are
 // asked — nothing is probed, and a stopped distro is never opened.
 func wslReady(kind string) []distro {
+	if !wslRunningWithin(wslRunningWait) {
+		return nil
+	}
 	wsl.Lock()
-	wslRunningLocked()
 	var ds []distro
 	for _, n := range wsl.names {
 		if d := wsl.seen[n]; d != nil && wsl.running[n] && wslKindOf(kind).found(*d) {
@@ -1559,8 +1847,10 @@ func wslClaudeStandIn(model string) string {
 // wslClaudeClassifier is ClassifierStandIn for a Claude Code in a running
 // distro, known by the same User-Agent.
 func wslClaudeClassifier(model string) string {
+	if !wslRunningWithin(wslRunningWait) {
+		return ""
+	}
 	wsl.Lock()
-	wslRunningLocked()
 	var ds []distro
 	for _, n := range wsl.names {
 		if d := wsl.seen[n]; d != nil && wsl.running[n] && wslKindOf("claude").found(*d) {
@@ -1636,15 +1926,25 @@ var wslProbeScript = sync.OnceValue(func() string {
 			s += `[ -d "$HOME/` + k.dir + `" ] && echo dir:` + k.dir + `; `
 		}
 		if k.bin != "" {
-			s += `p=$(command -v ` + k.bin + ` 2>/dev/null || wslbin ` + k.bin + `) && echo "bin:` + k.bin + ` $p"`
+			look := `command -v ` + k.bin + ` 2>/dev/null || wslbin ` + k.bin
+			if k.installed != "" {
+				look = `{ [ -f "$HOME/` + k.installed + `" ] && [ -x "$HOME/` + k.installed + `" ] && echo "$HOME/` + k.installed + `"; } || ` + look
+			}
+			s += `p=$(` + look + `) && echo "bin:` + k.bin + ` $p"`
 			if k.version {
 				// not one on Windows' drives (WSL's /mnt/c), which isn't the distro's
 				s += ` && case "$p" in /mnt/*) ;; *) echo "ver:` + k.id + ` $(PATH="${p%/*}:$PATH" timeout 10 "$p" --version </dev/null 2>&1 | head -n1)";; esac`
 			}
 			s += `; `
 		}
+		if k.file != "" {
+			s += `for f in "$HOME"/` + k.file + `; do [ -f "$f" ] && [ -x "$f" ] && { echo "file:` + k.file + `"; break; }; done; `
+		}
 	}
 	s += `[ -d "$HOME/` + wslCopilotDir + `" ] && echo dir:` + wslCopilotDir + `; `
+	for _, dir := range wslAntigravityDirs {
+		s += `[ -d "$HOME/` + dir + `" ] && echo dir:` + dir + `; `
+	}
 	// where each agent folder that leads elsewhere leads (distro.open):
 	// "link:.codex /mnt/c/Users/me/.codex", or "link:.codex" alone where
 	// readlink -f couldn't say
@@ -1686,7 +1986,9 @@ func wslProbe(name string) *distro {
 		return nil
 	}
 	if wslKept(*d) {
-		d.Root = wslRoot(name)
+		if d.Root = wslRoot(name); d.Root == "" {
+			return nil
+		}
 	}
 	return d
 }
@@ -1706,7 +2008,7 @@ func parseProbe(name, out string) *distro {
 		switch k, v, _ := strings.Cut(l, ":"); k {
 		case "home":
 			d.Home = strings.TrimRight(v, "/")
-		case "dir":
+		case "dir", "file":
 			d.Has[l] = true
 		case "ver":
 			id, said, _ := strings.Cut(v, " ")
@@ -1754,7 +2056,7 @@ func parseProbe(name, out string) *distro {
 				d.Gateway = f[2]
 			}
 		case "ns":
-			if f := strings.Fields(v); len(f) >= 2 && net.ParseIP(f[1]) != nil {
+			if f := strings.Fields(v); len(f) >= 2 && wslNameserverHost(f[1]) {
 				ns = f[1]
 			}
 		case "net":
@@ -1793,6 +2095,25 @@ func parseProbe(name, out string) *distro {
 	}
 	return d
 }
+
+// wslNameserverHost says ns, a distro's first nameserver, may be Windows,
+// for a distro with no default route: under NAT without DNS tunneling WSL
+// writes Windows' address on vEthernet (WSL) there. Never WSL's DNS
+// tunneling address, 10.255.255.254, which is the distro's own (on its
+// lo) and hands names to Windows' resolver: CyberCaius on Discord had it
+// under NAT. Nor a loopback one (systemd-resolved's 127.0.0.53), an
+// unspecified one, or a fake-ip DNS's (198.18.0.0/15, netguard.FakeIP).
+func wslNameserverHost(ns string) bool {
+	a, err := netip.ParseAddr(ns)
+	if err != nil {
+		return false
+	}
+	a = a.Unmap()
+	return a != wslDNSTunnel && !a.IsLoopback() && !a.IsUnspecified() && !a.IsLinkLocalUnicast() && !netguard.FakeIP(a)
+}
+
+// wslDNSTunnel is the nameserver WSL writes under dnsTunneling.
+var wslDNSTunnel = netip.MustParseAddr("10.255.255.254")
 
 // onWindowsDrive is whether path, inside a distro, is on one of Windows'
 // drives: under a mount win lists, or under /mnt/<letter>/ as WSL mounts
@@ -1911,3 +2232,420 @@ var (
 	noticeWSLNoRelay     = newNotice("WSL {distro} is in {net} networking with localhostForwarding=false in %UserProfile%\\.wslconfig, so 127.0.0.1 there, where its {agent} was pointed, isn't relayed to Windows, where blackpie listens. Remove localhostForwarding=false under [wsl2] (it is on by default) and run wsl --shutdown.")
 	noticeWSLAsleep      = newNotice("WSL {distro} isn't running: blackpie shows what it last saw there, and starts it only to change something.")
 )
+
+// H1_B1_K1 on X: a company's firewall (火绒企业版), which its user can't
+// open, kept a distro under NAT off Windows' address on vEthernet (WSL),
+// while Windows' own address on the LAN answered from WSL. Where the
+// gateway's address on the WSL network (or the WSL via in its place) is
+// found shut from inside a distro under NAT, blackpie asks the gateway to
+// listen at each of Windows' other addresses as well (gateway.SetWSLVia,
+// let in only from Windows itself or WSL), asks from the distro which of
+// them answers, keeps that one as the via and lets the others go. Every
+// NAT distro's agents on blackpie are then set again to reach it there
+// (distro.host, Rewire), the address they were on being blackpie's to move
+// (wslHost, wslMovedFrom). Where the via is found shut later and the WSL
+// network's address answers again, the via is dropped. A setting isn't
+// needed: what answers is found.
+
+// wslViaFits says ip, one of Windows' addresses, may be a WSL via: never
+// one in 198.18.0.0/15 (netguard.FakeIP). A TUN proxy's own adapter sits
+// there (Clash Verge's, Mihomo's 198.18.0.1), and its fake-ip DNS answers
+// every name from there too. It answers from WSL only while the proxy runs
+// in TUN mode, and it was taken over Windows' address on vEthernet (WSL),
+// which answered as well: CyberCaius on Discord, with
+// "default via 172.25.160.1" in WSL under NAT, had Codex there pointed at
+// http://198.18.0.x:3425.
+//
+// Nor one at the edge of its adapter's network (netEdge): the network's own
+// address or its broadcast, which no host is given. CyberCaius again, after
+// 0.1.5454: Claude Code in WSL stayed on http://192.18.0.0:3425, Clash
+// Verge's TUN adapter with its fake-ip range set to 192.18.0.0/16 (Mihomo
+// puts the TUN at the range's first address).
+func wslViaFits(ip string) bool {
+	a, err := netip.ParseAddr(ip)
+	if err != nil || netguard.FakeIP(a) {
+		return false
+	}
+	at := net.ParseIP(ip)
+	for _, n := range wslWinNets() {
+		if n.Contains(at) && netEdge(&net.IPNet{IP: at, Mask: n.Mask}) {
+			return false
+		}
+	}
+	return true
+}
+
+// netEdge says n's address is its network's own (host bits all zero) or
+// its broadcast (all one). A /31 or /32 has neither.
+func netEdge(n *net.IPNet) bool {
+	ip := n.IP.To4()
+	ones, bits := n.Mask.Size()
+	if ip == nil || bits != 32 || ones >= 31 {
+		return false
+	}
+	mask := net.IP(n.Mask).To4()
+	zero, all := true, true
+	for i := range ip {
+		host := ip[i] &^ mask[i]
+		zero = zero && host == 0
+		all = all && host == ^mask[i]
+	}
+	return zero || all
+}
+
+// wslWinNets are the IPv4 networks of Windows' adapters that are up, with
+// its address on each: where a via's network is read (wslViaFits). None off
+// Windows. A var for the tests.
+var wslWinNets = func() []*net.IPNet {
+	if runtime.GOOS != "windows" {
+		return nil
+	}
+	ifs, err := net.Interfaces()
+	if err != nil {
+		return nil
+	}
+	var out []*net.IPNet
+	for _, i := range ifs {
+		if i.Flags&net.FlagUp == 0 || i.Flags&net.FlagLoopback != 0 {
+			continue
+		}
+		addrs, _ := i.Addrs()
+		for _, a := range addrs {
+			if n, ok := a.(*net.IPNet); ok && n.IP.To4() != nil {
+				out = append(out, n)
+			}
+		}
+	}
+	return out
+}
+
+// hostname is base's host, without its port; "" when it can't be read.
+func hostname(base string) string {
+	u, err := url.Parse(base)
+	if err != nil {
+		return ""
+	}
+	return u.Hostname()
+}
+
+// wslViaCandidates are Windows' own IPv4 addresses off the WSL networks:
+// its LAN's first, other vEthernet adapters' (Hyper-V's Default Switch)
+// last, a TUN proxy's or a network's edge never (wslViaFits, netEdge).
+// None off Windows. A var for the tests.
+var wslViaCandidates = func() []string {
+	if runtime.GOOS != "windows" {
+		return nil
+	}
+	ifs, err := net.Interfaces()
+	if err != nil {
+		return nil
+	}
+	var first, last []string
+	for _, i := range ifs {
+		if i.Flags&net.FlagUp == 0 || i.Flags&net.FlagLoopback != 0 || strings.Contains(i.Name, "(WSL") {
+			continue
+		}
+		addrs, _ := i.Addrs()
+		for _, a := range addrs {
+			n, ok := a.(*net.IPNet)
+			if !ok || n.IP.To4() == nil || n.IP.IsLinkLocalUnicast() || n.IP.IsLoopback() || gateway.OnWSLNet(n.IP.String()) || !wslViaFits(n.IP.String()) || netEdge(n) {
+				continue
+			}
+			if strings.HasPrefix(i.Name, "vEthernet") {
+				last = append(last, n.IP.String())
+			} else {
+				first = append(first, n.IP.String())
+			}
+		}
+	}
+	return append(first, last...)
+}
+
+// wslViaListening waits until the gateway listens at ip, as told from here
+// (a connection from Windows itself is let in there); the gateway in
+// another process looks for new vias every 10s. A var for the tests.
+var wslViaListening = func(ip string) bool {
+	addr := net.JoinHostPort(ip, gateway.Port())
+	for deadline := time.Now().Add(15 * time.Second); time.Now().Before(deadline); time.Sleep(250 * time.Millisecond) {
+		if c, err := net.DialTimeout("tcp", addr, time.Second); err == nil {
+			c.Close()
+			return true
+		}
+	}
+	return false
+}
+
+// wslNetListening waits until the gateway listens at ip, Windows' address
+// on a WSL network, as told from here: wslViaListening. A var for the
+// tests.
+var wslNetListening = func(ip string) bool { return wslViaListening(ip) }
+
+// wslViaMu lets one search for a via run at a time.
+var wslViaMu sync.Mutex
+
+// wslFindVia looks for a way from distro d to the gateway, once shut, the
+// address it found shut: the WSL network's again, else another of
+// Windows' addresses (see above), tried one by one while the gateway
+// listens at all of them. The one that answers is kept; the agents of
+// every distro under NAT on blackpie then are set again to reach it there.
+// True when shut, asked again, answers after all.
+func wslFindVia(d distro, shut string) bool {
+	wslViaMu.Lock()
+	defer wslViaMu.Unlock()
+	port := gateway.Port()
+	url := func(ip string) string { return "http://" + net.JoinHostPort(ip, port) }
+	// old are the vias held; fit those of them that may be one
+	// (wslViaFits): one that may not is let go, and its agents moved
+	var old, fit []string
+	for _, ip := range gateway.WSLVia() {
+		old = append(old, ip.String())
+		if wslViaFits(ip.String()) {
+			fit = append(fit, ip.String())
+		}
+	}
+	keep := func(via []string) { wslKeepVia(old, via) }
+	if len(fit) > 0 && shut != url(fit[0]) {
+		// found already, by another agent's ask
+		if ok, told := wslReach(d.Name, url(fit[0])); ok && told {
+			if len(fit) < len(old) {
+				keep(fit)
+			}
+			return false
+		}
+	}
+	if len(old) > 0 && shut != url(d.Gateway) {
+		// the via shut: the WSL network's address may answer again
+		if ok, told := wslReach(d.Name, url(d.Gateway)); ok && told {
+			log.Printf("wsl: WSL %s reaches blackpie at %s again", d.Name, url(d.Gateway))
+			keep(nil)
+			return false
+		}
+	}
+	if shut == url(d.Gateway) && wslNetListening(d.Gateway) {
+		// the WSL network's address, found shut, may have been asked
+		// before the gateway listened there: WSL's adapter comes and goes
+		// with its VM, and the gateway looks for it every 10s
+		// (gateway.serveWSL). It is asked again once the gateway answers
+		// there from Windows, and kept when it answers: a via is only for
+		// a distro that can't reach it. Once taken, a via is let go only
+		// when it shuts, so one taken on a passing failure stayed
+		// (CyberCaius on Discord: Codex in WSL on another of Windows'
+		// addresses while 172.25.160.1 answered)
+		if ok, told := wslReach(d.Name, shut); ok && told {
+			if len(old) > 0 {
+				keep(nil)
+			}
+			return true
+		}
+	}
+	var cands []string
+	for _, c := range wslViaCandidates() {
+		if url(c) != shut && wslViaFits(c) {
+			cands = append(cands, c)
+		}
+	}
+	if len(cands) == 0 {
+		if len(fit) < len(old) {
+			keep(fit)
+		}
+		return false
+	}
+	if err := gateway.SetWSLVia(old, cands); err != nil {
+		log.Printf("wsl: can't listen for WSL beyond its network: %v", err)
+		return false
+	}
+	for _, c := range cands {
+		if !wslViaListening(c) {
+			continue
+		}
+		if ok, told := wslReach(d.Name, url(c)); ok && told {
+			log.Printf("wsl: WSL %s can't reach blackpie at %s; it reaches it at %s", d.Name, shut, c)
+			keep([]string{c})
+			return false
+		}
+	}
+	keep(fit)
+	return false
+}
+
+// wslOnVia says base is on a WSL via held for d, a NAT distro whose own
+// way to Windows is its address on the WSL network.
+func wslOnVia(d distro, base string) bool {
+	if d.Gateway == "" || d.Net == "bridged" || wslrun.HostLoopback(d.Net) || !gateway.OnWSLNet(d.Gateway) {
+		return false
+	}
+	h := net.ParseIP(hostname(base))
+	return h != nil && !h.Equal(net.ParseIP(d.Gateway)) && slices.ContainsFunc(gateway.WSLVia(), h.Equal)
+}
+
+// A via is for a distro that can't reach Windows at its address on the WSL
+// network, and was let go only when it shut. One taken while that address
+// failed once, or one that isn't Windows' for good (a TUN proxy's adapter,
+// CyberCaius on Discord: 192.18.0.0 with "default via 172.25.160.1"),
+// answers on, and the agents on it stayed there after the WSL network's
+// address answered again. That address is asked again now and then while a
+// via answers (wslViaBack), and every via is let go once it answers.
+
+// wslBackAge is how often a distro on a via that answers asks the WSL
+// network's address again (wslViaBack): asked through wsl.exe, which costs a
+// distro whose address there stays shut a few seconds each time. A var for
+// the tests.
+var wslBackAge = 5 * time.Minute
+
+var wslBack struct {
+	sync.Mutex
+	at map[string]time.Time
+}
+
+// wslViaBack asks d's address on the WSL network again, at most once in
+// wslBackAge, and lets every via go when it answers: the agents on one are
+// moved back there (wslKeepVia).
+func wslViaBack(d distro) {
+	wslBack.Lock()
+	if wslBack.at == nil {
+		wslBack.at = map[string]time.Time{}
+	}
+	if at, ok := wslBack.at[d.Name]; ok && time.Since(at) < wslBackAge {
+		wslBack.Unlock()
+		return
+	}
+	wslBack.at[d.Name] = time.Now()
+	wslBack.Unlock()
+	wslViaMu.Lock()
+	defer wslViaMu.Unlock()
+	var old []string
+	for _, ip := range gateway.WSLVia() {
+		old = append(old, ip.String())
+	}
+	if len(old) == 0 {
+		return
+	}
+	nat := "http://" + net.JoinHostPort(d.Gateway, gateway.Port())
+	if ok, told := wslReach(d.Name, nat); ok && told {
+		log.Printf("wsl: WSL %s reaches blackpie at %s again; %v let go", d.Name, nat, old)
+		wslKeepVia(old, nil)
+	}
+}
+
+// wslKeepVia makes via the WSL vias in place of old, the ones held, and
+// moves every agent on blackpie in a NAT distro to where it reaches Windows
+// then (Codex's own URLs moved, the others set again). Under wslViaMu.
+func wslKeepVia(old, via []string) {
+	if slices.Equal(via, old) {
+		if err := gateway.SetWSLVia(old, nil); err != nil {
+			log.Printf("wsl: can't keep the way to blackpie from WSL: %v", err)
+		}
+		return
+	}
+	on := wslOnGateway()
+	from := make([]string, len(on))
+	for i, a := range on {
+		from[i] = a.pointedAt()
+	}
+	if err := gateway.SetWSLVia(via, nil); err != nil {
+		log.Printf("wsl: can't keep the way to blackpie from WSL: %v", err)
+		return
+	}
+	// each via let go is one WSL reached Windows at before, so an agent
+	// still on it is blackpie's to move
+	var left []string
+	for _, v := range old {
+		if !slices.Contains(via, v) {
+			left = append(left, v)
+		}
+	}
+	wslViaLeft(left...)
+	// one that moves its own addresses (Codex's two URLs) is moved; one
+	// whose way to blackpie changed is set again, whether or not its config
+	// says it is off (most kinds' Check reads only that blackpie's entry is
+	// there, so Rewire alone left them on the via: CyberCaius's CodeBuddy
+	// and opencode); the others are set again if their wiring is off
+	var again, rest []*Agent
+	var moved []string
+	var errs []error
+	for i, a := range on {
+		to := ""
+		if a.Gateway != nil {
+			to = a.Gateway()
+		}
+		if from[i] == "" || to == "" || from[i] == to {
+			rest = append(rest, a)
+			continue
+		}
+		if a.move == nil {
+			again = append(again, a)
+			continue
+		}
+		if err := a.move(from[i], to); err != nil {
+			errs = append(errs, err)
+			continue
+		}
+		moved = append(moved, a.Name)
+	}
+	m, e := setAgain(again)
+	moved, errs = append(moved, m...), append(errs, e...)
+	m, err := Rewire(rest)
+	moved = append(moved, m...)
+	if err != nil {
+		errs = append(errs, err)
+	}
+	if len(moved) > 0 || len(errs) > 0 {
+		log.Printf("wsl: set again to reach blackpie from WSL: %v %v", moved, joinErrs(errs))
+	}
+	if len(moved) > 0 && WSLMoved != nil {
+		WSLMoved()
+	}
+}
+
+// WSLMoved, when set, is told that agents in WSL were moved to where they
+// reach blackpie now (wslKeepVia): the library writes its entries that name
+// blackpie's address (the MCP hub's) at that one too. CyberCaius's Codex kept
+// the hub at the via after its model's URL moved.
+var WSLMoved func()
+
+// wslOnGateway are the agents on blackpie in distros under NAT, taken
+// before their way to Windows moves (as OnGateway before a port change).
+// A var for the tests, set in init: its agents' probes find vias.
+var wslOnGateway func() []*Agent
+
+func init() { wslOnGateway = wslOnGatewayNow }
+
+func wslOnGatewayNow() []*Agent { return wslOnGatewayOf(wslAgents()) }
+
+// wslOnGatewayOf are those of as on blackpie whose config still sends them
+// there.
+func wslOnGatewayOf(as []*Agent) []*Agent {
+	var out []*Agent
+	for _, a := range as {
+		if len(a.Fields) == 0 || !a.Wired() {
+			continue
+		}
+		if dr := a.Drift(); dr != nil && dr.Kind == "unwired" {
+			continue
+		}
+		out = append(out, a)
+	}
+	return out
+}
+
+// wslViaLeft notes vias let go as addresses every NAT distro reached
+// Windows at before (Was), so an agent still on it is blackpie's to move.
+func wslViaLeft(vias ...string) {
+	if len(vias) == 0 {
+		return
+	}
+	wsl.Lock()
+	defer wsl.Unlock()
+	for _, d := range wsl.seen {
+		if d == nil || d.Gateway == "" || d.Net == "bridged" || wslrun.HostLoopback(d.Net) {
+			continue
+		}
+		for _, via := range vias {
+			if !slices.Contains(d.Was, via) {
+				d.Was = append(d.Was, via)
+				wsl.dirty = true
+			}
+		}
+	}
+	wslSaveLocked()
+}

@@ -28,6 +28,7 @@ import (
 	"unicode/utf16"
 
 	"github.com/hmjz100/blackpie/internal/appdir"
+	"github.com/hmjz100/blackpie/internal/claudecode"
 	"github.com/hmjz100/blackpie/internal/desktopdir"
 	"github.com/hmjz100/blackpie/internal/edit"
 	"github.com/hmjz100/blackpie/internal/netproxy"
@@ -129,6 +130,9 @@ var cliSpecs = map[string]cliSpec{
 			return nil
 		}},
 	"gemini": {npm: []string{"@google/gemini-cli"}, brew: []string{"gemini-cli"}},
+	// Antigravity CLI: its version is read, and nothing is offered to
+	// install or update it (#7584)
+	"agy": {},
 	// DevEco Code: npm's @deveco/deveco-code, or its own installer's
 	// ~/.local/bin/deveco → ~/.local/share/deveco/versions/<v>/deveco
 	// (install), deveco.exe in ~\.local\bin on Windows (install.ps1),
@@ -216,6 +220,10 @@ var cliSpecs = map[string]cliSpec{
 	// the engine it pins (senpi) with it
 	"omo": {npm: []string{"omo-ai"},
 		self: func(bin, real string) []string { return []string{bin, "update"} }},
+	// @companion-ai/feynman from npm: its own `feynman update` updates its
+	// Pi packages, not Feynman (src/cli.ts), and points to npm or its
+	// installer for that
+	"feynman": {npm: []string{"@companion-ai/feynman"}},
 }
 
 // updater is how an installed CLI is brought up to date.
@@ -805,15 +813,12 @@ func (a *Agent) cliBin() (string, cliSpec) {
 		}
 		return "", spec
 	}
-	bin := binAt(a.Bin)
-	if !a.binsOwn(bin) {
-		// a launcher of another program's is not the CLI: where else a
-		// user's tools are installed, then (VS Code's copilot shim, #3269)
-		if at := proc.FindTool(a.Bin); a.binsOwn(at) {
-			bin = at
-		} else {
-			return "", spec
-		}
+	// a launcher of another program's is not the CLI: the next one on
+	// PATH, or where else a user's tools are installed (VS Code's copilot
+	// shim, #3269)
+	bin := a.ownBin()
+	if bin == "" {
+		return "", spec
 	}
 	if abs, err := filepath.Abs(bin); err == nil {
 		bin = abs
@@ -832,13 +837,7 @@ func (a *Agent) BinPath() string {
 		bin, _ := a.cliBin()
 		return bin
 	}
-	if bin := binAt(a.Bin); a.binsOwn(bin) {
-		return bin
-	}
-	if bin := proc.FindTool(a.Bin); a.binsOwn(bin) {
-		return bin
-	}
-	return ""
+	return a.ownBin()
 }
 
 // CLI is the agent's CLI: its version, the newest, and whether blackpie can
@@ -850,6 +849,13 @@ func (a *Agent) CLI() (c CLI, ok bool) {
 	if bin == "" {
 		if a.ID == "claude" && a.WSL == "" {
 			c.InDesktop, c.DesktopVersion = claudeInDesktop()
+			if path, _ := claudecode.Downloaded(); path != "" {
+				// the copy blackpie downloaded for its own runs (#7584): its
+				// version is shown, and no updater is offered, as blackpie
+				// keeps it current itself
+				c.Path, c.Version = path, installedVersion(path)
+				return c, true
+			}
 		}
 		return c, c.App != "" || c.InDesktop
 	}
@@ -888,9 +894,9 @@ func claudeInDesktop() (here bool, version string) {
 	return claudeDesktop(home).Detected(), ""
 }
 
-// InstalledVersion is what the agent's CLI on PATH says its version is: ""
-// for an agent without a CLI blackpie knows, one not on PATH, or one that
-// didn't say. Asked once per binary, like CLI's; nothing is fetched. An
+// InstalledVersion is what the agent's detected CLI says its version is: ""
+// for an agent without a CLI blackpie knows or one that didn't say. Asked once
+// per binary, like CLI's; nothing is fetched. An
 // agent in a WSL distro's is what the distro's own CLI said at its probe,
 // for the kinds that ask (wslKind.version), never this machine's.
 func (a *Agent) InstalledVersion() string {
@@ -898,6 +904,9 @@ func (a *Agent) InstalledVersion() string {
 		return a.wslVersion
 	}
 	bin, _ := a.cliBin()
+	if bin == "" && a.ID == "claude" {
+		bin, _ = claudecode.Downloaded()
+	}
 	if bin == "" {
 		return ""
 	}

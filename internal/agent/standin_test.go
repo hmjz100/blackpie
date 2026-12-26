@@ -6,10 +6,13 @@ import (
 	"testing"
 
 	"github.com/hmjz100/blackpie/internal/gateway"
+	"github.com/hmjz100/blackpie/internal/provider"
 	"github.com/hmjz100/blackpie/internal/usage"
 )
 
 func TestClaudeStandIn(t *testing.T) {
+	syncHome(t)
+	mustSave(t, provider.Provider{ID: "a", Name: "A", Key: "k", Anthropic: "http://127.0.0.1:1/v1", Models: []string{"main", "small", "big", "mid", "fab"}})
 	path := filepath.Join(t.TempDir(), "settings.json")
 	write := func(s string) {
 		if err := os.WriteFile(path, []byte(s), 0o644); err != nil {

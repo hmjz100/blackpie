@@ -3,8 +3,9 @@ package plugin
 // Plugin updates, as blackpie keeps itself up to date: the community's
 // plugins (@magpie-community/*, the ones the built-in subscriptions move
 // onto) update by themselves, a little after blackpie starts and every hour; anyone else's new version waits for the reader, who sees a dot
-// on Plugins and updates it with a click. A plugin pinned to a version
-// stays on it. Updating never cuts a reply streaming through a plugin:
+// on Plugins and updates it with a click. Each plugin's own switch
+// turns that on or off (AutoUpdates). A plugin pinned to a version stays
+// on it. Updating never cuts a reply streaming through a plugin:
 // the host it runs on finishes it (see Restart).
 
 import (
@@ -105,6 +106,10 @@ var (
 	// installNewest installs the version of the package npm has as its
 	// newest (installAt; tests stub it)
 	installNewest = installAt
+	// gitHeadOf is the commit a git plugin's repository is at now, and
+	// reinstallGit fetches one from it again (tests stub them)
+	gitHeadOf    = func(ctx context.Context, spec string) (string, error) { return GitHead(ctx, spec, true) }
+	reinstallGit = reinstall
 )
 
 func updatesPath() string { return filepath.Join(settings.Dir(), "plugin-updates.json") }
@@ -168,9 +173,11 @@ func LastUpdated(pkg string, since time.Time) (Updated, bool) {
 }
 
 // CheckUpdates asks npm for each plugin's newest version, updates the
-// community's (unpinned, switched on) to it and notes the others' as
-// waiting. The plugins updated are loaded again, a reply streaming
-// through the old ones finishing first.
+// ones blackpie updates by itself (AutoUpdates) to it and notes the others'
+// as waiting. The plugins updated are loaded again, a reply streaming
+// through the old ones finishing first. While the plugins answer
+// requests, an update it would make waits (UpdateWaits): loading it
+// again restarts every plugin.
 func CheckUpdates(ctx context.Context) (Updates, error) {
 	var es, gits []Entry
 	var names []string
@@ -191,20 +198,49 @@ func CheckUpdates(ctx context.Context) (Updates, error) {
 	var waiting []Waiting
 	var made []Updated
 	var errs []error
-	// a git one waits for the reader whoever's it is: its repository's
-	// newest commit is nobody's release
-	for _, e := range gits {
-		if head, err := GitHead(ctx, e.Spec, true); err == nil && GitBehind(e.Spec, head) {
-			waiting = append(waiting, Waiting{Spec: e.Spec, Package: Name(e.Spec), Version: short(GitCommit(e.Spec)), Latest: short(head), Git: true})
+	// the updates held while the plugins answer requests (UpdateWaits);
+	// every other plugin looked at has none held now
+	holds := map[string]bool{}
+	defer func() {
+		for _, e := range append(gits, es...) {
+			if !holds[e.Spec] {
+				updateGoes(e.Spec)
+			}
 		}
+	}()
+	// a git one waits for the reader whoever's it is, unless they switched
+	// its automatic updates on: its repository's newest commit is nobody's
+	// release
+	for _, e := range gits {
+		head, err := gitHeadOf(ctx, e.Spec)
+		if err != nil || !GitBehind(e.Spec, head) {
+			continue
+		}
+		w := Waiting{Spec: e.Spec, Package: Name(e.Spec), Version: short(GitCommit(e.Spec)), Latest: short(head), Git: true}
+		if !AutoUpdates(e) {
+			waiting = append(waiting, w)
+			continue
+		}
+		if err := reinstallGit(ctx, e.Spec); err != nil {
+			errs = append(errs, err)
+			log.Printf("updating the plugin %s: %s", e.Spec, err)
+			waiting = append(waiting, w)
+			continue
+		}
+		made = append(made, Updated{Package: w.Package, From: w.Version, To: w.Latest, At: time.Now().UTC().Truncate(time.Second)})
+		log.Printf("updated the plugin %s from %s to %s", e.Spec, w.Version, w.Latest)
 	}
 	for _, e := range es {
 		pkg, have, now := Name(e.Spec), Installed(e.Spec), latest[Name(e.Spec)]
 		if e.Off || have == "" || now == "" || !update.Newer(now, have) {
 			continue
 		}
-		if !Official(pkg) || Pinned(e.Spec) {
+		if !AutoUpdates(e) {
 			waiting = append(waiting, Waiting{Spec: e.Spec, Package: pkg, Version: have, Latest: now})
+			continue
+		}
+		if UpdateWaits(e.Spec, now) {
+			holds[e.Spec] = true
 			continue
 		}
 		if err := installNewest(ctx, pkg, now); err != nil {
@@ -293,7 +329,8 @@ func KeepUpdated(ctx context.Context) {
 			_, _ = CheckUpdates(cctx)
 			cancel()
 		}
-		t.Reset(updateEvery)
+		// sooner when an update waits for the plugins to be quiet
+		t.Reset(nextLook(updateEvery))
 	}
 }
 
@@ -323,8 +360,8 @@ type VersionCheck struct {
 	// because GitHub's rate limit was used up, for the page to say so in
 	// its own words, as the library's skills do (#1942)
 	Limited *GitHubLimit `json:"limited,omitempty"`
-	// Auto is whether blackpie updates it by itself (the community's,
-	// unpinned, switched on), so an update found would come anyway
+	// Auto is whether blackpie updates it by itself (AutoUpdates), so an
+	// update found would come anyway
 	Auto bool `json:"auto"`
 	Off  bool `json:"off"`
 }
@@ -358,12 +395,11 @@ func CheckNow(ctx context.Context) VersionChecks {
 	sem := make(chan struct{}, npmAtOnce)
 	for i, e := range es {
 		c := VersionCheck{Spec: e.Spec, Package: Name(e.Spec), Version: Installed(e.Spec), Off: e.Off}
-		c.Auto = Official(c.Package) && !Pinned(e.Spec) && !e.Off
+		c.Auto = AutoUpdates(e)
 		switch {
 		case IsPath(e.Spec):
 			c.Status = "folder"
 		case IsGit(e.Spec):
-			c.Auto = false
 			if c.Commit = short(GitCommit(e.Spec)); c.Commit == "" {
 				c.Status = "git"
 			}
@@ -409,7 +445,7 @@ func CheckNow(ctx context.Context) VersionChecks {
 			cancel()
 			if err == nil || errors.Is(err, errNotFound) {
 				npmMu.Lock()
-				npmCached()[c.Package] = npmEntry{info, time.Now()}
+				npmCached()[c.Package] = npmEntry{Info: info, At: time.Now(), WeeklyAt: time.Now()}
 				saveNPM()
 				npmMu.Unlock()
 			}

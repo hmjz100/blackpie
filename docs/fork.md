@@ -101,7 +101,7 @@ and test compilation, tests declared in Darwin test files, process-tree and
 file/update/session/cache checks, and building and starting the app with
 `--version`. This catches native integration failures without repeating the
 full gateway suite and race detector on every push. The smoke job has a
-20-minute execution limit; runner queue time is outside that limit. It does
+30-minute execution limit; runner queue time is outside that limit. It does
 not prove full macOS business-suite or race coverage. For that, run Test
 manually with `full_macos` enabled; the full suite and race detector share one
 Mac runner in a separate workflow queue.
@@ -126,23 +126,93 @@ Select `main` as the workflow branch, set `ref` to the main commit to build
    the number.
    A commit that already has a published release is skipped, not rebuilt.
 2. **mac**, **cli**, **linux**, **windows-check** build the 15 application files
-   and prove the Windows and Linux apps start and answer on the gateway.
+   and prove the Windows and Linux apps start and answer on the gateway;
+   **arch** repacks the Linux app and the terminal build into `blackpie-bin` and
+   `blackpie-cli-bin`, then writes the pacman databases `blackpie.db` (x86_64) and
+   `blackpie-aarch64.db` (aarch64) with `repo-add` and reads them back with
+   pacman.
 3. **publish** verifies the file set, creates `dist/SHA256SUMS`, generates bilingual
-   notes, uploads them, and publishes a draft release atomically: the updater
-   never sees a half-uploaded release. It explicitly reserves the Git tag and
-   resolves lightweight or annotated tags to the build commit, including a
-   creation conflict; it checks again immediately before making the draft
-   public. `--target` is retry metadata, not proof of the tag's commit.
+   notes, uploads them and the two pacman databases, and publishes a draft release
+   atomically: the updater never sees a half-uploaded release. It explicitly
+   reserves the Git tag and resolves lightweight or annotated tags to the build
+   commit, including a creation conflict; it checks again immediately before
+   making the draft public. `--target` is retry metadata, not proof of the tag's
+   commit.
 
 Runs are artifacts-only unless `publish` is ticked. To make a public release,
-tick it explicitly; the exact commit must already have a successful main
-Test run. A published release contains exactly the 16 files the updater looks
-for; anything else fails the run instead of shipping.
+tick it explicitly; the exact commit must already have a successful main-push
+Test run. A published release contains the 20 files the updater looks for plus
+the two pacman databases; anything else fails the run instead of shipping. The
+checksums cover the 19 builds only: a database is generated from them in the
+same run and carries no signature, so a checksum beside it adds nothing.
 
 Signing is optional. Without `MAC_CERTIFICATE_P12` the mac build is ad-hoc
 signed and not notarised; without `DEEPSEEK_API_KEY` the notes stay English
 and use the commit list. Set the repository variable `RELEASE_NOTES_MODEL` to
 change the default `deepseek-chat` model. See the workflow for signing secrets.
+
+### The Arch packages
+
+A release also carries `blackpie-bin-<version>-1-<arch>.pkg.tar.zst` (the desktop
+app) and `blackpie-cli-bin-<version>-1-<arch>.pkg.tar.zst` (the terminal build),
+for `x86_64` and `aarch64`. Both are `-bin` packages: the **arch** job in the
+release workflow runs `makepkg` in Arch's own `archlinux:base-devel` image and
+repacks the binary the **linux** or **cli** job already built (the app also
+started), so nothing is compiled twice and the installed binary is the one CI
+ran. Both install `/usr/bin/blackpie`, which is why the two conflict: they are the
+same command, with and without the window. `blackpie-bin` depends on `gtk3` and
+`webkit2gtk-4.1`; `blackpie-cli-bin` needs neither.
+
+The menu entry is `internal/gui/blackpie.desktop`, one file for both ways it is
+installed: the app embeds it and writes it into the user's applications folder
+with `@EXE@` replaced by its own path, and the package installs it with
+`/usr/bin/blackpie` instead. Its name is `blackpie` and its icon `blackpie.png`, beside
+it in the user's `~/.local/share` or in `/usr/share` for the package. Earlier
+versions wrote those two files as `blackpie.desktop` and `blackpie.png`; what is
+already in the user's folder stays there, so an upgrade may leave both until
+the user removes the old one.
+
+An aarch64 package is built on the x86_64 runner with `CARCH` overridden in a
+copy of `makepkg.conf`, which is sound only because the package compiles
+nothing: Arch Linux ARM publishes no official container image, and the binary
+comes from the ARM runner.
+
+A packaged install is updated by pacman, which blackpie says: `internal/update`
+reads pacman's own database to find the package that owns its binary. A
+`blackpie-bin` or `blackpie-cli-bin` install is told to run `sudo pacman -Syu`,
+because the repository below serves it; a package from the AUR (upstream's
+`blackpie-bin`) is still told to run its AUR helper's `yay -S`.
+
+`site/public/install.sh` is upstream's installer for upstream's releases, so it
+keeps writing upstream's `blackpie.desktop`; it is not a path this fork's packages
+go through.
+
+### The pacman repository
+
+The same job writes a pacman repository beside the packages: `repo-add` builds
+`blackpie.db` from the x86_64 packages and `blackpie-aarch64.db` from the aarch64
+ones, and both are published in the release's assets. One database per
+architecture, because a release's assets are one flat namespace and a database
+holds one record per package name. Users add it to `/etc/pacman.conf`:
+
+```ini
+[blackpie]
+Server = https://github.com/hmjz100/blackpie/releases/latest/download
+SigLevel = Optional TrustAll
+```
+
+`releases/latest/download` is a stable URL that follows GitHub's Latest, and
+**publish** gives `--latest` only to the highest patch version, so a release
+that lands after a newer one cannot move the repository back. The databases are
+not signed, hence `TrustAll`: signing would mean `repo-add --sign`, each user's
+`pacman-key --lsign-key`, and `Required DatabaseOptional` in place of that line.
+A database names only the versions its own release carries, and older versions
+are kept nowhere else: one is installed from its own release with
+`pacman -U <asset URL>`. Deleting a release takes its databases with it, and
+`releases/latest/download/blackpie.db` answers 404 until the next release. A
+machine that installed a package by hand with `pacman -U` keeps it after the
+repository is added: `pacman -Syu` takes it over as the repository's package,
+and does not downgrade a version newer than the repository's.
 
 ## Deliberately omitted automation
 

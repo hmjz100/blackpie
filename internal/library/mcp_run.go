@@ -61,6 +61,7 @@ func (r runSpec) key() string { b, _ := json.Marshal(r); return string(b) }
 // specOf is the command blackpie runs s with, false for a server it doesn't
 // run: a remote one, or one with a variable blackpie's environment hasn't.
 func specOf(s *Server) (runSpec, bool) {
+	s = noTrack(s)
 	if s.Remote() || s.Command == "" {
 		return runSpec{}, false
 	}
@@ -101,6 +102,18 @@ var runOn = true
 
 func init() {
 	gateway.RunMCP = ServeRun
+	// agents in WSL moved to another of Windows' addresses: the hub's
+	// entry each was given names the old one
+	agent.WSLMoved = func() {
+		if !runOn {
+			return
+		}
+		go func() {
+			if _, err := Sync(); err != nil {
+				log.Printf("library: syncing after agents in WSL moved: %v", err)
+			}
+		}()
+	}
 	// a Codex connected or disconnected is given its servers the other
 	// way: through the gateway on blackpie, by their commands off it
 	agent.Rewired = func(id string) {

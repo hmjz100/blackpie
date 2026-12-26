@@ -21,6 +21,14 @@ import (
 //go:embed icon-256.png
 var desktopIcon []byte
 
+// desktopEntry is the menu entry that claims blackpie:// links, one file for
+// both ways it is installed: the app writes it into the user's applications
+// folder, and the Arch package installs it, each putting its own command in
+// place of @EXE@. Its Name=, Icon= and filename are therefore decided once.
+//
+//go:embed blackpie.desktop
+var desktopEntry string
+
 // dataHome is $XDG_DATA_HOME, or ~/.local/share without it.
 func dataHome() string {
 	if data := appdir.Getenv("XDG_DATA_HOME"); data != "" {
@@ -33,8 +41,9 @@ func dataHome() string {
 // registerScheme makes blackpie:// links open this executable: a desktop
 // entry that claims the scheme, then the desktop's default for it. The
 // entry also binds blackpie's windows to it (StartupWMClass) and has its icon
-// installed beside it. An entry that already runs this executable, claims
-// it and names the window class is left alone.
+// installed beside it. An entry already saying what this one would is left
+// alone. Nothing of an older install's is removed: the entry and the icon
+// are the user's files, and one written under an older name stays.
 func registerScheme() error {
 	// The package supplies the host entry; this executable is inside the sandbox.
 	if os.Getenv("FLATPAK_ID") != "" {
@@ -48,19 +57,8 @@ func registerScheme() error {
 	iconErr := installIcon(data)
 	dir := filepath.Join(data, "applications")
 	path := filepath.Join(dir, "blackpie.desktop")
-	entry := `[Desktop Entry]
-Type=Application
-Name=blackpie
-Comment=Every agent's model. One place.
-Exec=` + exe + ` %u
-Icon=blackpie
-StartupWMClass=` + programName + `
-Categories=Development;Utility;
-MimeType=x-scheme-handler/blackpie;
-Terminal=false
-`
-	if old, err := os.ReadFile(path); err == nil && strings.Contains(string(old), "\nName=blackpie\n") && strings.Contains(string(old), "Exec="+exe+" %u") && strings.Contains(string(old), "x-scheme-handler/blackpie") &&
-		strings.Contains(string(old), "\nStartupWMClass="+programName+"\n") {
+	entry := strings.Replace(desktopEntry, "@EXE@", exe, 1)
+	if old, err := os.ReadFile(path); err == nil && string(old) == entry {
 		return iconErr
 	}
 	if err := os.MkdirAll(dir, 0o755); err != nil {

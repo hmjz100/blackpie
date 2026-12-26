@@ -153,6 +153,12 @@ type Provider struct {
 	AuthType  string  `json:"authType"`
 	AccountID string  `json:"accountId"`
 	Models    []Model `json:"models"`
+	// ListKept says Models are the last good list, kept because this
+	// answer fell back (keepListed). The relist loop asks soon once, then
+	// leaves a plugin that keeps falling back on its normal interval.
+	// Never written: an answer kept so lists the same as the one before,
+	// with no change to tell (sameList).
+	ListKept bool `json:"-"`
 	// FellBack says the plugin's models hook couldn't fetch its vendor's
 	// list and gave the default one back.
 	FellBack bool `json:"fellBack,omitempty"`
@@ -164,6 +170,12 @@ type Provider struct {
 	Accounts []Account `json:"accounts"`
 	// Single is the auth hook declaring that sign-in replaces one identity.
 	Single bool `json:"single,omitempty"`
+	// Importable says the plugin takes accounts from a file (auth.import).
+	Importable  bool              `json:"importable,omitempty"`
+	ImportFrom  string            `json:"importFrom,omitempty"`
+	ImportFroms map[string]string `json:"importFroms,omitempty"`
+	// CLI is the vendor CLI the plugin runs through and can install itself (auth.cli).
+	CLI *CLI `json:"cli,omitempty"`
 	// MaxConcurrency is how many requests the plugin says each of its
 	// accounts takes at once (blackpie's own field, which OpenCode ignores:
 	// the auth hook's maxConcurrency, else package.json's
@@ -237,6 +249,7 @@ type Account struct {
 	// Models are the ids of the provider's models this account has, when
 	// the provider has more than one account; none, it has them all.
 	Models    []string `json:"models,omitempty"`
+	ListKept  bool     `json:"-"` // the last good list, kept as Provider.ListKept says
 	FellBack  bool     `json:"fellBack,omitempty"`
 	ListError string   `json:"listError,omitempty"`
 }
@@ -257,6 +270,14 @@ var (
 	// provSettling is set while Settle runs: no refresh starts, nor goes
 	// on to a newer invalidation, to start a host in a folder going away.
 	provSettling bool
+	// provNoBG suppresses background refreshes started by Cached (for tests).
+	provNoBG bool
+	// provKeptAt is when provCache was kept: plugin-providers.json's
+	// time once this blackpie wrote it, else when the list was kept. A
+	// file another blackpie wrote later is its newer listing
+	// (listedElsewhere); one from before is no news, its own write
+	// having failed (a rename Windows refused) or not.
+	provKeptAt time.Time
 )
 
 func providersPath() string { return filepath.Join(settings.Dir(), "plugin-providers.json") }
@@ -310,6 +331,7 @@ func commitProviders(ps []Provider, epoch *uint64) []Provider {
 	ps = keepUnloaded(ps, provCache)
 	was := provCache
 	provCache, provGood, provTried = ps, true, true
+	provKeptAt = time.Now()
 	provMu.Unlock()
 	b, err := json.Marshal(ps)
 	if err == nil {
@@ -320,7 +342,13 @@ func commitProviders(ps []Provider, epoch *uint64) []Provider {
 				_ = json.Unmarshal(kept, &was)
 			}
 		}
-		_ = writeWhole(providersPath(), b)
+		if writeWhole(providersPath(), b) == nil {
+			if st, err := os.Stat(providersPath()); err == nil {
+				provMu.Lock()
+				provKeptAt = st.ModTime()
+				provMu.Unlock()
+			}
+		}
 	}
 	if err != nil || !sameList(was, b) {
 		listed()
@@ -462,6 +490,7 @@ func keepListed(ps, last []Provider) []Provider {
 		}
 		if p.FellBack && !l.FellBack && len(l.Models) > 0 {
 			ps[i].Models, ps[i].FellBack, ps[i].ListError = l.Models, false, ""
+			ps[i].ListKept = true
 			// the first account's list is the provider's: it is kept with it
 			if len(ps[i].Accounts) > 0 && ps[i].Accounts[0].Models == nil {
 				ps[i].Accounts[0].FellBack, ps[i].Accounts[0].ListError = false, ""
@@ -474,6 +503,7 @@ func keepListed(ps, last []Provider) []Provider {
 			for _, b := range l.Accounts {
 				if b.Key == a.Key && !b.FellBack && len(b.Models) > 0 {
 					ps[i].Accounts[j].Models, ps[i].Accounts[j].FellBack, ps[i].Accounts[j].ListError = b.Models, false, ""
+					ps[i].Accounts[j].ListKept = true
 				}
 			}
 		}
@@ -511,11 +541,73 @@ func keepUnloaded(ps, last []Provider) []Provider {
 	return ps
 }
 
+// keepListedMeanwhile is what checkList keeps for Cached while the host,
+// started again with the plugins as they are now, lists them: the list
+// kept here, with what another blackpie listed since it (listedElsewhere)
+// over it. checkList forgot the list kept here and left Cached the file
+// alone, so whenever the file was missing, unreadable or older than the
+// list (a write Windows refused), a plugin's models left /v1/models, the
+// agents' lists and the pickers until the listing was in, though a
+// request to one was still answered (#7863: two of a plugin's models
+// gone for minutes on Windows as plugins updated in the background). A
+// plugin removed or switched off leaves at once all the same: Cached
+// gives nothing of a plugin plugins.json doesn't have on, and the next
+// listing keeps nothing of one not installed (keepUnloaded).
+func keepListedMeanwhile() {
+	// no listing is kept meanwhile, as it would be lost under this one
+	provWriteMu.Lock()
+	defer provWriteMu.Unlock()
+	provMu.Lock()
+	last, at := provCache, provKeptAt
+	provMu.Unlock()
+	if last == nil {
+		return // nothing kept here: Cached reads the file
+	}
+	saved, mod, ok := listedElsewhere(at)
+	if !ok {
+		return
+	}
+	// a list the other blackpie's plugin fell back to is the one told
+	// here, and a plugin it had none of keeps what it listed here
+	ps := keepUnloaded(keepListed(saved, last), last)
+	provMu.Lock()
+	provCache, provKeptAt = ps, mod
+	provMu.Unlock()
+}
+
+// listedElsewhere is plugin-providers.json, and when it was written, when
+// another blackpie wrote it after at: false when it was written before (this
+// blackpie's own list, or an older one its write didn't replace), is missing
+// or can't be read. What it gives is its own to change.
+func listedElsewhere(at time.Time) ([]Provider, time.Time, bool) {
+	st, err := os.Stat(providersPath())
+	if err != nil || !st.ModTime().After(at) {
+		return nil, time.Time{}, false
+	}
+	b, err := steady.ReadFile(providersPath())
+	var ps []Provider
+	if err != nil || json.Unmarshal(b, &ps) != nil || ps == nil {
+		return nil, time.Time{}, false
+	}
+	return ps, st.ModTime(), true
+}
+
+// ListInBackground sets whether Cached starts a background refresh when the
+// cached list is stale, returning the prior setting (used by tests).
+func ListInBackground(on bool) bool {
+	provMu.Lock()
+	was := !provNoBG
+	provNoBG = !on
+	provMu.Unlock()
+	return was
+}
+
 // UseCached is for tests: Cached answers with ps, as though the plugins
 // had just been asked, without Bun; nil forgets them.
 func UseCached(ps []Provider) {
 	provMu.Lock()
 	provCache, provGood, provTried = ps, ps != nil, ps != nil
+	provKeptAt = time.Now()
 	// a refresh in flight began under what this replaces: what it read
 	// must not go over it
 	provEpoch++
@@ -621,6 +713,8 @@ func Settle() {
 	// answered with these
 	UseCached(nil)
 	cancelCatalogSyncs()
+	// nor a Bun download, which writes in the test's folder
+	endBunFetches()
 }
 
 // Cached is the plugins' providers as last asked, without starting the
@@ -675,7 +769,7 @@ func Cached() []Provider {
 		// Whether one is already in flight is read and set under one lock,
 		// so two callers asking at once start one refresh, not two.
 		provMu.Lock()
-		start := !provBusy && !provGood && !provTried && !provSettling
+		start := !provBusy && !provGood && !provTried && !provSettling && !provNoBG
 		var ctx context.Context
 		if start {
 			ctx, provCancel = context.WithCancel(context.Background())
@@ -863,8 +957,24 @@ const NewAccount = "new"
 // through the proxy ctx names (netproxy.With): the plugin's requests for
 // it, there and in Finish, go through that one (#1663).
 func Authorize(ctx context.Context, provider string, method int, inputs map[string]string, account string) (Authorization, error) {
+	return authorize(ctx, provider, method, inputs, account, "")
+}
+
+// AuthorizeAgain is Authorize for a new account, started for the account
+// again (its key) from that account's row: the sign-in is kept there when
+// it is that account (the same name, or what the plugin's auth.same says),
+// and goes beside it, or to the account it is, when it isn't.
+func AuthorizeAgain(ctx context.Context, provider string, method int, inputs map[string]string, again string) (Authorization, error) {
+	return authorize(ctx, provider, method, inputs, NewAccount, again)
+}
+
+func authorize(ctx context.Context, provider string, method int, inputs map[string]string, account, again string) (Authorization, error) {
 	var a Authorization
-	err := Call(ctx, "authorize", map[string]any{"provider": provider, "method": method, "inputs": inputs, "account": account, "proxy": proxyOf(ctx)}, &a)
+	args := map[string]any{"provider": provider, "method": method, "inputs": inputs, "account": account, "proxy": proxyOf(ctx)}
+	if again != "" {
+		args["again"] = again
+	}
+	err := Call(ctx, "authorize", args, &a)
 	return a, err
 }
 
@@ -907,12 +1017,26 @@ func Finish(ctx context.Context, session, code string) (Saved, error) {
 // APIKey signs in to account (a key, or NewAccount) with a key, as an
 // "api" method does, through the proxy ctx names.
 func APIKey(ctx context.Context, provider string, method int, inputs map[string]string, key, account string) (Saved, error) {
+	return apiKey(ctx, provider, method, inputs, key, account, "")
+}
+
+// APIKeyAgain is APIKey for a new account, started for the account again
+// (its key), as AuthorizeAgain.
+func APIKeyAgain(ctx context.Context, provider string, method int, inputs map[string]string, key, again string) (Saved, error) {
+	return apiKey(ctx, provider, method, inputs, key, NewAccount, again)
+}
+
+func apiKey(ctx context.Context, provider string, method int, inputs map[string]string, key, account, again string) (Saved, error) {
 	var r struct {
 		OK    bool   `json:"ok"`
 		Error string `json:"error"`
 		Saved
 	}
-	if err := Call(ctx, "apiKey", map[string]any{"provider": provider, "method": method, "inputs": inputs, "key": key, "account": account, "proxy": proxyOf(ctx)}, &r); err != nil {
+	args := map[string]any{"provider": provider, "method": method, "inputs": inputs, "key": key, "account": account, "proxy": proxyOf(ctx)}
+	if again != "" {
+		args["again"] = again
+	}
+	if err := Call(ctx, "apiKey", args, &r); err != nil {
 		return Saved{}, err
 	}
 	if !r.OK {
@@ -1071,6 +1195,51 @@ func Take(ctx context.Context, provider string, keys []string) (map[string]map[s
 // Restore puts auth back as provider's account key.
 func Restore(ctx context.Context, provider, key string, auth map[string]any) error {
 	return Call(ctx, "import", map[string]any{"provider": provider, "key": key, "auth": auth}, nil)
+}
+
+// CLI is a vendor CLI a plugin can install.
+type CLI struct {
+	Name   string `json:"name"`
+	Manual string `json:"manual,omitempty"`
+}
+
+// Imported is the outcome of one account handed to ImportFiles.
+type Imported struct {
+	Status   string `json:"status"`
+	User     string `json:"user"`
+	Error    string `json:"error"`
+	Provider string `json:"provider"`
+	Account  string `json:"account"`
+}
+
+// ImportFiles hands texts to provider's import hook (auth.import) and keeps
+// each account it took, through the proxy ctx carries.
+func ImportFiles(ctx context.Context, provider string, texts []string) ([]Imported, error) {
+	var r struct {
+		Results []Imported `json:"results"`
+	}
+	if err := Call(ctx, "importFiles", map[string]any{"provider": provider, "texts": texts, "proxy": proxyOf(ctx)}, &r); err != nil {
+		return nil, err
+	}
+	return r.Results, nil
+}
+
+// CLIInstalled asks the plugin whether the CLI its Provider.CLI names is on
+// this machine.
+func CLIInstalled(ctx context.Context, provider string) (bool, error) {
+	var r struct {
+		Installed bool `json:"installed"`
+	}
+	if err := Call(ctx, "cliInstalled", map[string]any{"provider": provider}, &r); err != nil {
+		return false, err
+	}
+	return r.Installed, nil
+}
+
+// InstallCLI has the plugin install the CLI its Provider.CLI names, through
+// the proxy ctx carries.
+func InstallCLI(ctx context.Context, provider string) error {
+	return Call(ctx, "installCli", map[string]any{"provider": provider, "proxy": proxyOf(ctx)}, nil)
 }
 
 // Usage is how much of its allowance one account has used, as the

@@ -63,6 +63,21 @@ type Library struct {
 	// install, or set aside after a check. A check offers only the others
 	// as new (skillnew.go).
 	SeenSkills map[string][]string `json:"seenSkills,omitempty"`
+	// WholeDirs are, by SeenSkills' keys, the folders there the user took
+	// whole: two or more of a folder's skills picked in one install from
+	// the picker, which left none of it out (tookWhole). An update takes
+	// in by itself the skills such a folder adds later (takesAll).
+	// Separate installs that come to cover a folder, the market's one
+	// skill at a time among them, never make one (#9244). This computer's
+	// own, as SeenSkills is.
+	WholeDirs map[string][]string `json:"wholeDirs,omitempty"`
+	// SkillsDir is the library/skills folder path last used to link skills
+	// on this computer, and PrevSkillsDirs are earlier ones (e.g. before a
+	// data-directory move or blackpie → blackpie migration). Neither is carried
+	// in sync bundles (carry.go); together they let Sync recognize and
+	// relink blackpie's own symlinks when the data folder moves.
+	SkillsDir      string   `json:"skillsDir,omitempty"`
+	PrevSkillsDirs []string `json:"prevSkillsDirs,omitempty"`
 	// kept is where a change put what it kept aside before the sync, for
 	// the sync to keep the agents' files beside it
 	kept *backups
@@ -165,7 +180,8 @@ func load() (*Library, error) {
 	if l.Applied == nil {
 		l.Applied = map[string]*Applied{}
 	}
-	l.heal() // blackpie's own servers run this computer's blackpie (self_here.go)
+	l.heal()          // blackpie's own servers run this computer's blackpie (self_here.go)
+	l.leaveUsersOut() // a token typed as an address's user name (skill_from.go, #8178)
 	return l, nil
 }
 
@@ -209,6 +225,7 @@ func (l *Library) save() error {
 	}
 	sort.Slice(l.Away, func(i, j int) bool { return l.Away[i].Name < l.Away[j].Name })
 	l.Instructions.Agents = orNone(l.Instructions.Agents)
+	l.leaveUsersOut()
 	b, err := json.MarshalIndent(l, "", "  ")
 	if err != nil {
 		return err

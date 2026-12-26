@@ -27,11 +27,13 @@ package agent
 // from the row.
 
 import (
+	"cmp"
 	"encoding/json"
 	"os"
 	"path"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"sort"
 	"strings"
 
@@ -40,10 +42,12 @@ import (
 
 	"github.com/hmjz100/blackpie/internal/edit"
 	"github.com/hmjz100/blackpie/internal/gateway"
+	"github.com/hmjz100/blackpie/internal/provider"
 	"github.com/hmjz100/blackpie/internal/update"
 )
 
 const agyModels = "customModelsConfig.customModels"
+const agyBlackpieSettings = "blackpie-settings.json"
 
 // AgyLaunch is the command that starts agy on blackpie's gateway and one of
 // its custom models, in the shell of this system. Its key names agy: its
@@ -52,28 +56,49 @@ const agyModels = "customModelsConfig.customModels"
 // (x-goog-api-key) alone. A command copied before, with the plain token,
 // still reaches blackpie.
 func AgyLaunch(model string) string {
-	return agyLaunchAt(gateway.URL(), agentKey("agy"), model, runtime.GOOS == "windows")
+	home, _ := homes()
+	cfg := filepath.Join(home, ".gemini", "antigravity-cli", agyBlackpieSettings)
+	return agyLaunchAt(gateway.URL(), agentKey("agy"), model, cfg, runtime.GOOS == "windows")
 }
 
 // agyLaunchAt is AgyLaunch for agy reaching the gateway at gw with key, in
-// PowerShell or a POSIX shell.
-func agyLaunchAt(gw, key, model string, powershell bool) string {
+// PowerShell or a POSIX shell, carrying --settings when settingsPath is set.
+func agyLaunchAt(gw, key, model, settingsPath string, powershell bool) string {
 	if powershell {
-		return `$env:GEMINI_API_KEY="` + key + `"; $env:GOOGLE_GEMINI_BASE_URL="` + gw + `"; agy --model '` + strings.ReplaceAll(model, "'", "''") + `'`
+		setArg := ""
+		if settingsPath != "" {
+			setArg = ` --settings '` + strings.ReplaceAll(settingsPath, "'", "''") + `'`
+		}
+		return `$env:GEMINI_API_KEY="` + key + `"; $env:GOOGLE_GEMINI_BASE_URL="` + gw + `"; agy` + setArg + ` --model '` + strings.ReplaceAll(model, "'", "''") + `'`
 	}
-	return "GEMINI_API_KEY=" + key + " GOOGLE_GEMINI_BASE_URL=" + gw + " agy --model '" + strings.ReplaceAll(model, "'", `'\''`) + "'"
+	setArg := ""
+	if settingsPath != "" {
+		setArg = " --settings '" + strings.ReplaceAll(settingsPath, "'", `'\''`) + "'"
+	}
+	return "GEMINI_API_KEY=" + key + " GOOGLE_GEMINI_BASE_URL=" + gw + " agy" + setArg + " --model '" + strings.ReplaceAll(model, "'", `'\''`) + "'"
 }
 
 // AgyStart is what starts agy on blackpie, the variables and the model,
-// while settings.json's model is one of blackpie's; nil and "" otherwise,
-// when agy starts as it is.
+// while blackpie-settings.json's (or legacy settings.json's) model is one of
+// blackpie's; nil and "" otherwise, when agy starts as it is.
 func AgyStart() (env []string, model string) {
+	env, model, _ = AgyStartConfig()
+	return env, model
+}
+
+// AgyStartConfig is AgyStart plus the path to blackpie-settings.json to pass
+// via --settings ("" for legacy settings.json wiring).
+func AgyStartConfig() (env []string, model, settingsPath string) {
 	home, _ := homes()
-	m := jsonGet(filepath.Join(home, ".gemini", "antigravity-cli", "settings.json"), "model")()
-	if !usesBlackpie(m) {
-		return nil, ""
+	dir := filepath.Join(home, ".gemini", "antigravity-cli")
+	mp := filepath.Join(dir, agyBlackpieSettings)
+	if m := jsonGet(mp, "model")(); usesBlackpie(m) {
+		return []string{"GEMINI_API_KEY=" + agentKey("agy"), "GOOGLE_GEMINI_BASE_URL=" + gateway.URL()}, m, mp
 	}
-	return []string{"GEMINI_API_KEY=" + agentKey("agy"), "GOOGLE_GEMINI_BASE_URL=" + gateway.URL()}, m
+	if m := jsonGet(filepath.Join(dir, "settings.json"), "model")(); usesBlackpie(m) {
+		return []string{"GEMINI_API_KEY=" + agentKey("agy"), "GOOGLE_GEMINI_BASE_URL=" + gateway.URL()}, m, ""
+	}
+	return nil, "", ""
 }
 
 // agyShell gives the user's shells the function agy, or takes it out of
@@ -102,6 +127,7 @@ func agyFunction(kind, prog string) string {
 		return `function agy {
     $real = Get-Command agy -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
     if (-not $real) { Write-Error 'agy is not installed'; return }
+    if (@($args | Where-Object { "$_" -match '^--?remote-control$' -or "$_" -eq 'remote-control' }).Count) { & $real @args; return }
     $start = @{}
     if (Test-Path -LiteralPath ` + q + `) {
         foreach ($l in @(& ` + q + ` agy env)) { $k, $v = "$l" -split '=', 2; if ($v) { $start[$k] = $v } }
@@ -109,8 +135,11 @@ func agyFunction(kind, prog string) string {
     if (-not $start.model) { & $real @args; return }
     $was = $env:GEMINI_API_KEY, $env:GOOGLE_GEMINI_BASE_URL
     $env:GEMINI_API_KEY = $start.GEMINI_API_KEY; $env:GOOGLE_GEMINI_BASE_URL = $start.GOOGLE_GEMINI_BASE_URL
+    $extra = @()
+    if ($start.settings -and -not @($args | Where-Object { "$_" -match '^--?settings(=|$)' }).Count) { $extra += '--settings', $start.settings }
+    if (-not @($args | Where-Object { "$_" -match '^--?model(=|$)' }).Count) { $extra += '--model', $start.model }
     try {
-        if (@($args | Where-Object { "$_" -match '^--?model(=|$)' }).Count) { & $real @args } else { & $real --model $start.model @args }
+        & $real @extra @args
     } finally { $env:GEMINI_API_KEY = $was[0]; $env:GOOGLE_GEMINI_BASE_URL = $was[1] }
 }`
 	}
@@ -171,27 +200,46 @@ func distroLoginShell(at place) string {
 const agyDistroModel = `s|^.*"model"[[:space:]]*:[[:space:]]*"\(` + blackpieID + `/[^"]*\)".*$|\1|p`
 
 // agyDistroFunction is the function agy in a distro's shell of kind:
-// while settings.json's model is blackpie's, the agy on PATH started with
-// the gateway at gw, its key and --model (none when one is given), as
-// `blackpie agy run` does on this machine; as it is otherwise.
+// while blackpie-settings.json's (or legacy settings.json's) model is blackpie's,
+// the agy on PATH started with the gateway at gw, its key, --settings and
+// --model (none when given, and untouched for remote-control); as it is
+// otherwise.
 func agyDistroFunction(kind, key, gw string) string {
 	q := func(v string) string { return "'" + strings.ReplaceAll(v, "'", `'\''`) + "'" }
+	mcfg := `"$HOME/.gemini/antigravity-cli/` + agyBlackpieSettings + `"`
 	settings := `"$HOME/.gemini/antigravity-cli/settings.json"`
 	if kind == "fish" {
 		fq := func(v string) string { return "'" + strings.NewReplacer(`\`, `\\`, "'", `\'`).Replace(v) + "'" }
 		return "function agy\n" +
-			"    set -l m (sed -n " + fq(agyDistroModel) + " " + settings + " 2>/dev/null | head -n 1)\n" +
+			"    for a in $argv\n" +
+			"        switch $a\n" +
+			"            case 'remote-control' '--remote-control' '-remote-control'\n" +
+			"                command agy $argv\n" +
+			"                return\n" +
+			"        end\n" +
+			"    end\n" +
+			"    set -l s " + mcfg + "\n" +
+			"    set -l m (sed -n " + fq(agyDistroModel) + " $s 2>/dev/null | head -n 1)\n" +
+			"    if test -z \"$m\"\n" +
+			"        set s ''\n" +
+			"        set m (sed -n " + fq(agyDistroModel) + " " + settings + " 2>/dev/null | head -n 1)\n" +
+			"    end\n" +
 			"    if test -z \"$m\"\n        command agy $argv\n        return\n    end\n" +
-			"    for a in $argv\n        switch $a\n            case '--model' '--model=*' '-model' '-model=*'\n                set m ''\n        end\n    end\n" +
+			"    for a in $argv\n        switch $a\n            case '--model' '--model=*' '-model' '-model=*'\n                set m ''\n            case '--settings' '--settings=*' '-settings' '-settings=*'\n                set s ''\n        end\n    end\n" +
 			"    if test -n \"$m\"\n        set argv --model $m $argv\n    end\n" +
+			"    if test -n \"$s\"\n        set argv --settings $s $argv\n    end\n" +
 			"    env GEMINI_API_KEY=" + fq(key) + " GOOGLE_GEMINI_BASE_URL=" + fq(gw) + " agy $argv\nend"
 	}
 	return agyPosixHead +
-		"  local m a\n" +
-		"  m=$(sed -n " + q(agyDistroModel) + " " + settings + " 2>/dev/null | head -n 1)\n" +
+		"  local m s a\n" +
+		`  for a in "$@"; do case "$a" in remote-control|--remote-control|-remote-control) command agy "$@"; return;; esac; done` + "\n" +
+		"  s=" + mcfg + "\n" +
+		"  m=$(sed -n " + q(agyDistroModel) + ` "$s" 2>/dev/null | head -n 1)` + "\n" +
+		`  if [ -z "$m" ]; then s=""; m=$(sed -n ` + q(agyDistroModel) + " " + settings + " 2>/dev/null | head -n 1); fi\n" +
 		`  if [ -z "$m" ]; then command agy "$@"; return; fi` + "\n" +
-		`  for a in "$@"; do case "$a" in --model|--model=*|-model|-model=*) m=;; esac; done` + "\n" +
+		`  for a in "$@"; do case "$a" in --model|--model=*|-model|-model=*) m=;; --settings|--settings=*|-settings|-settings=*) s=;; esac; done` + "\n" +
 		`  if [ -n "$m" ]; then set -- --model "$m" "$@"; fi` + "\n" +
+		`  if [ -n "$s" ]; then set -- --settings "$s" "$@"; fi` + "\n" +
 		"  GEMINI_API_KEY=" + q(key) + " GOOGLE_GEMINI_BASE_URL=" + q(gw) + ` command agy "$@"` + "\n}"
 }
 
@@ -211,46 +259,141 @@ func agyCustom(path string) map[string]json.RawMessage {
 
 func agy(home string) *Agent { return agyIn(here(home)) }
 
+// agyThroughApp is agy's Agent.ThroughApp: agy takes its gateway from
+// the Antigravity app's ~/.gemini/config/config.json, the file blackpie
+// wires the app in, and has no setting of its own to stay off it. Tried
+// with agy 1.5.20: a gateway turned off or emptied in its settings.json is
+// ignored, --settings refuses the key, an empty AGY_LLM_GATEWAY_URL is
+// read as unset, and admin_settings.json turns the app off too. The
+// legacy ~/.antigravity/settings.json goes unread. So with the app on
+// blackpie, agy is too, connected here or not (KorwinTeo on X). An
+// organisation's gateway or AGY_LLM_GATEWAY_URL naming another one wins
+// over the file, and then neither is on blackpie.
+func agyThroughApp(at place) func() string {
+	f := newAgyFile(at.open(antigravityFiles(at.home)[0]))
+	return func() string {
+		if !f.wired() {
+			return ""
+		}
+		// a distro's agy reads its own system's admin file, and reaches
+		// the gateway as the distro does (antigravityAdminAt)
+		if p := antigravityAdminAt(at); p != "" {
+			if u, ok := edit.GetJSON(p, "gateway.url"); ok && u != "" && u != at.gw() {
+				return ""
+			}
+		}
+		if u := antigravityEnvURL(at); u != "" && u != gateway.URL() {
+			return ""
+		}
+		return "Antigravity"
+	}
+}
+
 // agyIn is agy at a place: this machine's home, or a WSL distro's, whose
 // shells get a function of their own (agyDistroFunction).
 func agyIn(at place) *Agent {
 	home := at.home
 	dir := at.open(filepath.Join(home, ".gemini", "antigravity-cli"))
-	path := filepath.Join(dir, "settings.json")
-	get := jsonGet(path, "model")
-	provider := jsonGet(path, "modelProvider")
-	stashModel, stashProvider := "agy:"+path+":model", "agy:"+path+":modelProvider"
-	// setModels writes customModels with the user's own and, when with,
-	// blackpie's; none left takes the key out
-	setModels := func(with bool) error {
+	basePath := filepath.Join(dir, "settings.json")
+	blackpiePath := filepath.Join(dir, agyBlackpieSettings)
+	getBase := jsonGet(basePath, "model")
+	getBlackpie := jsonGet(blackpiePath, "model")
+	get := func() string {
+		if m := getBlackpie(); usesBlackpie(m) {
+			return m
+		}
+		return getBase()
+	}
+	providerOf := func(p string) string { return jsonGet(p, "modelProvider")() }
+	stashModel, stashProvider := "agy:"+basePath+":model", "agy:"+basePath+":modelProvider"
+	// put sets key to v in target, or takes it out for ""
+	put := func(target, key, v string) error {
+		if v == "" {
+			return edit.DelJSON(target, key)
+		}
+		return edit.SetJSON(target, edit.KV{Path: key, Value: v})
+	}
+	// takePick is the model agy is on. While blackpie-settings.json is on one
+	// of blackpie's, a model of blackpie's in settings.json is no older blackpie's
+	// wiring: it is the pick made in agy's /model, which writes it there,
+	// --settings or not. That pick is what agy starts on next, and
+	// settings.json's model goes back to what it was when blackpie was
+	// switched on. Taken for old wiring, the stash of an older blackpie, or
+	// none, was put there instead, and the user's own model and provider
+	// were lost (LolingVerse on X).
+	takePick := func() (string, error) {
+		m := getBase()
+		if !usesBlackpie(m) || !usesBlackpie(getBlackpie()) {
+			return get(), nil
+		}
+		return m, put(basePath, "model", agyConnectWas(cmp.Or(at.id, "agy")))
+	}
+	// cleanLegacy removes any blackpie/* wiring written into settings.json by
+	// an older blackpie so the user's own settings.json and Google sign-in stay
+	// untouched.
+	cleanLegacy := func() error {
+		if usesBlackpie(getBase()) {
+			if err := put(basePath, "modelProvider", unstash(stashProvider)); err != nil {
+				return err
+			}
+			if err := put(basePath, "model", unstash(stashModel)); err != nil {
+				return err
+			}
+		}
+		orig := agyCustom(basePath)
+		hasBlackpie := false
 		ms := map[string]any{}
-		for k, v := range agyCustom(path) {
+		for k, v := range orig {
+			if strings.HasPrefix(k, blackpieID+"/") {
+				hasBlackpie = true
+				continue
+			}
+			ms[k] = v
+		}
+		if !hasBlackpie {
+			return nil
+		}
+		if len(ms) > 0 {
+			return edit.SetJSON(basePath, edit.KV{Path: agyModels, Value: ms})
+		}
+		if err := edit.DelJSON(basePath, agyModels); err != nil {
+			return err
+		}
+		if v, ok := edit.GetJSON(basePath, "customModelsConfig"); ok && strings.TrimSpace(v) == "{}" {
+			return edit.DelJSON(basePath, "customModelsConfig")
+		}
+		return nil
+	}
+	// writeBlackpieSettings writes blackpie-settings.json carrying the user's own
+	// custom models from settings.json beside blackpie's, leaving settings.json
+	// untouched (as @magpie-community/agent-agy v0.2.0 does).
+	writeBlackpieSettings := func(model string) error {
+		ms := map[string]any{}
+		for k, v := range agyCustom(basePath) {
 			if !strings.HasPrefix(k, blackpieID+"/") {
 				ms[k] = v
 			}
 		}
-		if with {
-			for _, m := range sharedModels("agy") {
-				ms[blackpieID+"/"+m.ID] = map[string]string{"apiProvider": "API_PROVIDER_GOOGLE_GEMINI", "modelName": m.ID}
+		for _, m := range sharedModels("agy") {
+			ms[blackpieID+"/"+m.ID] = map[string]string{"apiProvider": "API_PROVIDER_GOOGLE_GEMINI", "modelName": m.ID}
+			for _, l := range agyLevels(m.Efforts) {
+				ms[agyLevelKey(blackpieID+"/"+m.ID, l)] = map[string]string{"apiProvider": "API_PROVIDER_GOOGLE_GEMINI", "modelName": m.ID, "thinkingLevel": l}
 			}
 		}
-		if len(ms) > 0 {
-			return edit.SetJSON(path, edit.KV{Path: agyModels, Value: ms})
+		if ms[model] == nil && ms[agyLevelOf(model)] != nil {
+			model = agyLevelOf(model) // a level its model no longer has
 		}
-		if err := edit.DelJSON(path, agyModels); err != nil {
+		return edit.SetJSON(blackpiePath,
+			edit.KV{Path: "model", Value: model},
+			edit.KV{Path: "modelProvider", Value: "gemini"},
+			edit.KV{Path: agyModels, Value: ms},
+		)
+	}
+	removeBlackpieSettings := func() error {
+		if err := os.Remove(blackpiePath); err != nil && !os.IsNotExist(err) {
 			return err
 		}
-		if v, ok := edit.GetJSON(path, "customModelsConfig"); ok && strings.TrimSpace(v) == "{}" {
-			return edit.DelJSON(path, "customModelsConfig")
-		}
 		return nil
-	}
-	// put sets key to v, or takes it out for ""
-	put := func(key, v string) error {
-		if v == "" {
-			return edit.DelJSON(path, key)
-		}
-		return edit.SetJSON(path, edit.KV{Path: key, Value: v})
 	}
 	// the function agy, in this machine's shells or the distro's
 	distro := at.sys != nil
@@ -277,11 +420,12 @@ func agyIn(at place) *Agent {
 		if !distro {
 			return AgyLaunch(model)
 		}
-		return agyLaunchAt(gw(), key(), model, false)
+		return agyLaunchAt(gw(), key(), model, at.native(blackpiePath), false)
 	}
 	return &Agent{
 		ID: "agy", Name: "Antigravity CLI", Icon: "antigravity-color", Aliases: []string{"antigravity-cli"}, Spelled: prefixed, NoNames: true,
-		Bin: "agy", Dir: dir, Path: path,
+		Bin: "agy", Dir: dir, Path: basePath,
+		ThroughApp: agyThroughApp(at),
 		Launch: func() string {
 			if v := get(); usesBlackpie(v) {
 				return launch(v)
@@ -295,12 +439,19 @@ func agyIn(at place) *Agent {
 			return "agy"
 		},
 		Sync: func() error {
-			on := usesBlackpie(get())
+			v, err := takePick()
+			if err != nil {
+				return err
+			}
+			on := usesBlackpie(v)
 			shell(on)
 			if !on {
 				return nil
 			}
-			return setModels(true)
+			if err := writeBlackpieSettings(v); err != nil {
+				return err
+			}
+			return cleanLegacy()
 		},
 		Notice: func() string {
 			v := get()
@@ -324,11 +475,15 @@ func agyIn(at place) *Agent {
 			if !usesBlackpie(v) {
 				return ""
 			}
-			if _, ok := agyCustom(path)[v]; !ok {
-				return "Antigravity CLI's custom model " + v + " (settings.json) is gone, so it no longer reaches blackpie"
+			cfgPath := blackpiePath
+			if !usesBlackpie(getBlackpie()) {
+				cfgPath = basePath
 			}
-			if p := provider(); p != "gemini" {
-				return "Antigravity CLI's modelProvider (settings.json) is " + orDefault(p) + ", not gemini, so it asks Google directly"
+			if _, ok := agyCustom(cfgPath)[v]; !ok {
+				return "Antigravity CLI's custom model " + v + " (" + filepath.Base(cfgPath) + ") is gone, so it no longer reaches blackpie"
+			}
+			if p := providerOf(cfgPath); p != "gemini" {
+				return "Antigravity CLI's modelProvider (" + filepath.Base(cfgPath) + ") is " + orDefault(p) + ", not gemini, so it asks Google directly"
 			}
 			// a distro's function names the gateway's address: one WSL
 			// changed on a restart (NAT) no longer reaches it
@@ -343,43 +498,45 @@ func agyIn(at place) *Agent {
 		},
 		Fields: []Field{{
 			Key: "model", Label: "model",
-			Get: get,
+			// a level's custom model is its model's, the level agy's
+			Get: func() string { return agyLevelOf(get()) },
 			Set: func(v string) error {
-				cur := get()
-				if ref, ok := strings.CutPrefix(v, blackpieID+"/"); ok && isBlackpie(ref) {
-					if !usesBlackpie(cur) {
-						stash(map[string]string{stashModel: cur, stashProvider: provider()})
-					}
-					if err := setModels(true); err != nil {
+				cur, err := takePick()
+				if err != nil {
+					return err
+				}
+				if ref, ok := strings.CutPrefix(agyLevelOf(v), blackpieID+"/"); ok && isBlackpie(ref) {
+					if err := writeBlackpieSettings(v); err != nil {
 						return err
 					}
-					if err := edit.SetJSON(path, edit.KV{Path: "modelProvider", Value: "gemini"}, edit.KV{Path: "model", Value: v}); err != nil {
+					if err := cleanLegacy(); err != nil {
 						return err
 					}
 					shell(true)
 					return nil
 				}
-				if usesBlackpie(cur) {
-					// back to what the user had
-					if v == "" {
-						v = unstash(stashModel)
-					} else {
-						forget(stashModel)
-					}
-					if err := put("modelProvider", unstash(stashProvider)); err != nil {
+				if err := removeBlackpieSettings(); err != nil {
+					return err
+				}
+				if err := cleanLegacy(); err != nil {
+					return err
+				}
+				if v != "" {
+					if err := put(basePath, "model", v); err != nil {
 						return err
 					}
-				}
-				if err := put("model", v); err != nil {
-					return err
+				} else if !usesBlackpie(cur) {
+					if err := put(basePath, "model", ""); err != nil {
+						return err
+					}
 				}
 				if usesBlackpie(cur) {
 					shell(false)
 				}
-				return setModels(false)
+				return nil
 			},
 			Options: func(cur map[string]string) []Option {
-				custom := agyCustom(path)
+				custom := agyCustom(basePath)
 				// its own say they go to their provider, not through blackpie,
 				// as every agent's own do (EZN7L2C3, #834)
 				var own []Option
@@ -400,7 +557,106 @@ func agyIn(at place) *Agent {
 				}
 				return withVia(group("Antigravity CLI", own), "agy", blackpieID+"/")
 			},
-		}},
+		}, agyEffortField(func() bool { return !at.cold && usesBlackpie(get()) }), agySubagentField(func() bool { return !at.cold && usesBlackpie(get()) })},
+	}
+}
+
+// agyLevelNames are the levels a custom model of agy's takes as its
+// thinkingLevel, weakest first: agy 1.5.20 takes low, medium, high, xhigh
+// and max ("customModels %q: ignoring thinkingLevel %q (want low, medium,
+// high, xhigh, or max)"; 1.5.9 took the first three) and asks the model
+// at it (generationConfig.thinkingConfig.thinkingLevel), which the gateway
+// asks for over the row's (agyLevelAsked). With low, medium and high
+// alone, a model of high and max (DeepSeek V4, GLM-5.3) had no level to
+// pick in agy's /model (Neo on Discord). An older agy ignores the level
+// it doesn't take and asks the model's own (thinkingBudget -1).
+var agyLevelNames = []string{"low", "medium", "high", "xhigh", "max"}
+
+// agyLevels are the levels of efforts agy's custom models can ask, weakest
+// first: none unless two or more, as one is no choice.
+func agyLevels(efforts []string) []string {
+	var out []string
+	for _, l := range agyLevelNames {
+		if slices.ContainsFunc(efforts, func(e string) bool { return strings.EqualFold(e, l) }) {
+			out = append(out, l)
+		}
+	}
+	if len(out) < 2 {
+		return nil
+	}
+	return out
+}
+
+// agyLevelKey is the key of the custom model that asks key's model at
+// level. agy's /effort is turned away for every custom model, one with a
+// thinkingLevel too ("Effort isn't adjustable for …", agy 1.5.9), and its
+// /model lists custom models by key, so each level is one of its own
+// there (LolingVerse on X: no thinking depth in agy).
+func agyLevelKey(key, level string) string { return key + ":" + level }
+
+// agyLevelOf is the key of the model a level's custom model asks: key
+// without its level; key as it is otherwise.
+func agyLevelOf(key string) string {
+	i := strings.LastIndex(key, ":")
+	if i < 0 || !slices.Contains(agyLevelNames, key[i+1:]) || !usesBlackpie(key) {
+		return key
+	}
+	return key[:i]
+}
+
+// agyConnectWas is the model the agy of id (agy, or a distro's) was on
+// when blackpie was switched on for it, when it was the user's own; "" otherwise.
+func agyConnectWas(id string) string {
+	var was map[string]string
+	json.Unmarshal([]byte(unstashPeek(id+".connect.was")), &was)
+	if m := was["model"]; !usesBlackpie(m) {
+		return m
+	}
+	return ""
+}
+
+// agySubagentField picks the model agy's subagents and swarm workers run
+// on. They name only agy's own Gemini models (invoke_subagent's flash,
+// pro and flash_lite, a swarm worker's gemini-4-hydrogen-high …), never
+// a custom one, and agy has no setting that maps them: its Orchestrator's
+// planner and executor are for a Google sign-in only, not the API key
+// blackpie starts it with (agy 1.5.19). So it is blackpie's setting
+// (settings.AgySubagentModel), which the gateway reads on each request
+// (gateway agySubagentPick): Live, no restart of agy.
+func agySubagentField(on func() bool) Field {
+	return Field{
+		Key: "subagent", Label: "subagent model", Quiet: true, Live: true,
+		Get: gateway.AgySubagentModel,
+		Set: gateway.SetAgySubagentModel,
+		Options: func(map[string]string) []Option {
+			if !on() {
+				return nil
+			}
+			return viaBlackpie("agy", "")
+		},
+	}
+}
+
+// agyEffortField is how hard agy's models reason, picked in its row. agy
+// 1.5 has --effort (low, medium, high) and /effort for one session only;
+// /effort is turned away for blackpie's models ("not adjustable", xyenon on
+// Discord) and works on the Google names agy knows, and either one's level
+// goes over the row's (gateway.agyLevelAsked). settings.json has no key for
+// it. Its request asks thinkingBudget -1, the model's own choice; the
+// gateway asks it for the level picked here (provider.AgentEffort), as the
+// model takes it. Offered only while agy is on blackpie's models, and never
+// read at a stopped distro (#3896).
+func agyEffortField(on func() bool) Field {
+	return Field{
+		Key: "effort", Label: "effort",
+		Get: func() string { return provider.AgentEffort("agy") },
+		Set: func(v string) error { return provider.SetAgentEffort("agy", v) },
+		Options: func(map[string]string) []Option {
+			if !on() {
+				return nil
+			}
+			return pickedEfforts("agy")
+		},
 	}
 }
 

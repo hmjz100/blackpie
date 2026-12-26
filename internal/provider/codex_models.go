@@ -16,18 +16,25 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"testing"
 	"time"
 
 	"github.com/hmjz100/blackpie/internal/catalog"
 	"github.com/hmjz100/blackpie/internal/codexcat"
+	"github.com/hmjz100/blackpie/internal/lazyre"
 	"github.com/hmjz100/blackpie/internal/proc"
 	"github.com/hmjz100/blackpie/internal/settings"
+	"github.com/hmjz100/blackpie/internal/source"
 )
 
-// codexClientVersion is the Codex CLI version the models list is asked for
-// when Codex CLI has not asked itself yet: the list leaves out models newer
-// than the client asking.
-const codexClientVersion = "0.159.0"
+// codexClientVersion is the oldest Codex CLI version the models list is
+// asked for and requests say they are: npm's latest @openai/codex on
+// 2026-11-18. The list leaves out models newer than the client asking
+// (each entry's minimal_client_version): GPT-6.2 Sol and Astra need
+// 0.166.0, and at the 0.159.0 this was before, a user with no newer Codex
+// CLI never saw them (zzstar101 and m0eaki on X). A fixed version goes
+// stale as Codex releases, so npm's latest counts too (codexPublished).
+const codexClientVersion = "0.169.1"
 
 // codexModels asks the ChatGPT backend which Codex models the account's own
 // plan has — a Free account lists fewer than a Plus or Pro one, and one it
@@ -35,7 +42,21 @@ const codexClientVersion = "0.159.0"
 // models_cache.json, but that one is of whichever account Codex CLI last
 // asked with, if it ran at all.
 func codexModels(ctx context.Context, sign func(context.Context, *http.Request, []byte) error) ([]catalog.Model, error) {
-	u := CodexBase + "/models?client_version=" + url.QueryEscape(codexVersion())
+	ms, _, err := codexModelsAsked(ctx, sign)
+	return ms, err
+}
+
+// codexModelsAsked is codexModels, and the client version the list was
+// asked for: the backend lists a model only to a client new enough for
+// it, so a list is kept with it (codexListBehind).
+func codexModelsAsked(ctx context.Context, sign func(context.Context, *http.Request, []byte) error) ([]catalog.Model, string, error) {
+	ver := codexVersion()
+	ms, err := codexModelsAt(ctx, sign, ver)
+	return ms, ver, err
+}
+
+func codexModelsAt(ctx context.Context, sign func(context.Context, *http.Request, []byte) error, ver string) ([]catalog.Model, error) {
+	u := CodexBase + "/models?client_version=" + url.QueryEscape(ver)
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
 	if err != nil {
 		return nil, err
@@ -72,7 +93,9 @@ func codexModels(ctx context.Context, sign func(context.Context, *http.Request, 
 func CodexLiveList(ctx context.Context) ([]byte, error) {
 	home, _ := os.UserHomeDir()
 	p, ok := codexAccount(home)
-	if !ok || p.Account == nil || p.Account.sign == nil {
+	// a saved account served in Codex's place (codexStandIn) isn't one
+	// Codex is signed in to
+	if !ok || p.Account == nil || p.Account.sign == nil || p.Account.standIn {
 		return nil, errors.New("Codex is not signed in to ChatGPT")
 	}
 	ctx = ViaSignedIn(ctx, "codex")
@@ -116,7 +139,8 @@ var codexVersionCache struct {
 }
 
 // codexVersion is the client version the models list is asked for: the
-// newest of the Codex CLI installed, the one Codex CLI last asked with and
+// newest of the Codex CLI installed, the one Codex CLI last asked with,
+// a Codex seen through the gateway, npm's latest (codexPublished) and
 // codexClientVersion. The list leaves out models newer than the client
 // asking, and Codex CLI's models_cache.json keeps the version it was written
 // with until Codex next asks — after an update that brought new models
@@ -144,7 +168,91 @@ func codexVersion() string {
 		}
 		codexVersionCache.v, codexVersionCache.at = v, time.Now()
 	}
-	return newerVersion(codexVersionCache.v, codexSeen.get())
+	return newerVersion(newerVersion(codexVersionCache.v, codexSeen.get()), codexPublished())
+}
+
+// codexNpmLatest is where npm says which @openai/codex is latest, the
+// release its installs and `npm i -g @openai/codex` get; a var so tests
+// can serve one.
+var codexNpmLatest = codexNpmRegistry
+
+const codexNpmRegistry = "https://registry.npmjs.org/@openai/codex/latest"
+
+// codexPublishedEvery is how often npm is asked again.
+const codexPublishedEvery = 6 * time.Hour
+
+var codexPublishedCache struct {
+	sync.Mutex
+	v      string    // the latest read, "" before one is
+	at     time.Time // when it was last asked
+	asking bool
+}
+
+// codexPublished is npm's latest Codex CLI as last read, "" before it is:
+// asked in the background at most every codexPublishedEvery, through the
+// mirrors when npm doesn't answer, and never from a test binary unless a
+// test points codexNpmLatest at a fake.
+func codexPublished() string {
+	codexPublishedCache.Lock()
+	defer codexPublishedCache.Unlock()
+	v, u := codexPublishedCache.v, codexNpmLatest
+	if codexPublishedCache.asking || time.Since(codexPublishedCache.at) < codexPublishedEvery || testing.Testing() && u == codexNpmRegistry {
+		return v
+	}
+	codexPublishedCache.asking = true
+	go func() {
+		found := codexAskPublished(u)
+		codexPublishedCache.Lock()
+		if found != "" {
+			codexPublishedCache.v = found
+		}
+		codexPublishedCache.at, codexPublishedCache.asking = time.Now(), false
+		codexPublishedCache.Unlock()
+	}()
+	return v
+}
+
+var codexReleaseRe = lazyre.New(`^\d{1,4}\.\d{1,4}\.\d{1,6}$`)
+
+// codexAskPublished is the version u says is latest, or "" when it can't
+// be read or isn't a release version (an alpha is never named: the
+// backend's lists and requests are a release's).
+func codexAskPublished(u string) string {
+	c := &http.Client{Timeout: 8 * time.Second, Transport: http.DefaultClient.Transport}
+	req, err := http.NewRequest(http.MethodGet, u, nil)
+	if err != nil {
+		return ""
+	}
+	req.Header.Set("Accept", "application/json")
+	res, err := source.Do(c, req)
+	if err != nil {
+		return ""
+	}
+	defer res.Body.Close()
+	if res.StatusCode != http.StatusOK {
+		return ""
+	}
+	var got struct {
+		Version any `json:"version"`
+	}
+	if json.NewDecoder(io.LimitReader(res.Body, 4<<20)).Decode(&got) != nil {
+		return ""
+	}
+	if v, _ := got.Version.(string); codexReleaseRe.MatchString(v) {
+		return v
+	}
+	return ""
+}
+
+// ForgetCodexClientsForTest forgets the Codex versions seen and read, so
+// a test's codexVersion starts from codexClientVersion.
+func ForgetCodexClientsForTest() {
+	codexSeen.Lock()
+	codexSeen.v = ""
+	codexSeen.Unlock()
+	codexVersionCache.Lock()
+	codexVersionCache.v, codexVersionCache.at = "", time.Time{}
+	codexVersionCache.Unlock()
 }
 
 // codexCLIVersion is what the codex CLI at exe says its version is; a var
@@ -319,6 +427,68 @@ func (a *Account) Lists(model string) bool {
 	return slices.ContainsFunc(live, func(m catalog.Model) bool { return m.ID == model })
 }
 
+// ListLags says the account's own list, which leaves model out
+// (Lists), can't say the plan lacks it: the list is older than the model,
+// as blackpie knows it. That is so when an account in listing (those whose
+// lists have it) has had it only since after this one's list was fetched,
+// the vendor giving the model since, or when a ChatGPT account's list was
+// asked for an older Codex than blackpie speaks as now, or for one it didn't
+// keep, as the backend lists a model only to a client new enough for it
+// (wudao_85256 on Discord: two Plus accounts, the second's list asked
+// before gpt-6.1-sol was listed to the Codex asking, and Routing said "its
+// plan doesn't list gpt-6.1-sol", never asking it, not even with the
+// first out of its allowance). Such a list says nothing of the model:
+// unknown, the account asked as one that lists it. listing is the accounts
+// whose lists have it (the gateway's perKeyEvery).
+func (a *Account) ListLags(model string, listing []*Account) bool {
+	if a == nil || a.plugin != nil || a.Agent == "claude" {
+		return false // their lists are of another kind (pluginLists, claudeLists)
+	}
+	key := accountModels(a.Agent, a.User)
+	_, fetched, ok := catalog.Live(key)
+	if !ok {
+		return false
+	}
+	if a.Agent == "codex" && codexListBehind(catalog.LiveAsked(key)) {
+		return true
+	}
+	ids := []string{model}
+	if a.Agent == "antigravity" {
+		if variants, family := AntigravityVariants(model); family {
+			ids = ids[:0]
+			for _, id := range variants {
+				ids = append(ids, id)
+			}
+		}
+	}
+	for _, o := range listing {
+		if o == nil || o.plugin != nil || o.Agent != a.Agent {
+			continue
+		}
+		for _, id := range ids {
+			if since, ok := catalog.LiveSince(accountModels(o.Agent, o.User), id); ok && since.After(fetched.Add(listRound)) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// listRound is how far apart two accounts' lists may be fetched and still
+// count as one look: lists fetched in one refresh are moments apart, and a
+// model one has and the other lacks there is the plans' difference, not
+// a list older than the model (TestCodexProviderListsEveryAccountsModels,
+// TestAntigravityPoolRoutesDiscoveredModels).
+const listRound = 10 * time.Minute
+
+// codexListBehind says a ChatGPT account's list asked for Codex version
+// asked is behind the one blackpie asks as now, or its version wasn't kept:
+// a model the backend lists only to a newer client may be missing from it.
+func codexListBehind(asked string) bool {
+	now := codexVersion()
+	return asked == "" || asked != now && newerVersion(asked, now) != asked
+}
+
 // Levels are the reasoning levels the account's own list gives the model —
 // a Free ChatGPT plan's may be fewer than a Plus one's — and ok is false
 // when that list wasn't fetched, doesn't have the model or gives it none.
@@ -374,7 +544,7 @@ func (a *Account) Tiers(model string) (tiers []string, ok bool) {
 func codexPoolModels(ms []catalog.Model) []catalog.Model {
 	var lists [][]catalog.Model
 	for _, l := range Logins("codex") {
-		if l.Active || !l.On {
+		if l.Active || l.first || !l.On {
 			continue
 		}
 		if live, _, ok := catalog.Live(accountModels("codex", l.User)); ok {
@@ -430,9 +600,14 @@ func levelRank(e string) int {
 // /codex/models calls from one address for accounts no Codex was using
 // (the audit after owl's deactivated accounts, 10-30). A plan's models
 // change seldom: once a day, one account a look, so they drift apart.
+// codexBehindRetry is how long a saved account's list asked for an older
+// Codex (codexListBehind) waits after a try before it is asked again:
+// each such list is asked at once, as one with none, but one that keeps
+// failing waits.
 const (
 	codexSavedListAge = 24 * time.Hour
 	codexSavedAtOnce  = 1
+	codexBehindRetry  = time.Hour
 )
 
 // codexSavedAsked is when each saved account's list was last asked for,
@@ -463,16 +638,32 @@ func codexFetchSaved(ctx context.Context) {
 	ls := Logins("codex")
 	codexSavedAsked.Lock()
 	for _, l := range ls {
-		if l.Active || !l.On {
+		if l.Active || l.first || !l.On {
 			continue
 		}
-		_, at, ok := catalog.Live(accountModels("codex", l.User))
+		key := accountModels("codex", l.User)
+		_, at, ok := catalog.Live(key)
 		if !ok {
 			fresh = append(fresh, due{l.User, at})
 			continue
 		}
-		if a := codexSavedAsked.m[strings.ToLower(l.User)]; a.After(at) {
-			at = a
+		asked := codexSavedAsked.m[strings.ToLower(l.User)]
+		if codexListBehind(catalog.LiveAsked(key)) && now.Sub(asked) >= codexBehindRetry {
+			// asked for an older Codex than blackpie speaks as now: its
+			// list may lack what the backend lists to the newer one
+			fresh = append(fresh, due{l.User, at})
+			continue
+		}
+		if now.Sub(asked) >= codexBehindRetry && slices.ContainsFunc(ls, func(o Login) bool {
+			return !strings.EqualFold(o.User, l.User) && catalog.LiveNewest(accountModels("codex", o.User)).After(at.Add(listRound))
+		}) {
+			// another account's list has had a model only since this one
+			// was fetched: asked again, so it says whether the plan has it
+			fresh = append(fresh, due{l.User, at})
+			continue
+		}
+		if asked.After(at) {
+			at = asked
 		}
 		if now.Sub(at) >= codexSavedListAge {
 			stale = append(stale, due{l.User, at})
@@ -488,8 +679,8 @@ func codexFetchSaved(ctx context.Context) {
 		user := d.user
 		sign := codexSign(func(ctx context.Context) (string, string, error) { return savedLoginToken(ctx, "codex", user) })
 		// through the account's own proxy, if it has one
-		if ms, err := codexModels(ViaLogin(ctx, "codex", user), sign); err == nil {
-			catalog.SaveLive(accountModels("codex", user), CodexBase, ms)
+		if ms, ver, err := codexModelsAsked(ViaLogin(ctx, "codex", user), sign); err == nil {
+			catalog.SaveLiveAsked(accountModels("codex", user), CodexBase, ver, ms)
 		}
 	}
 }
@@ -542,23 +733,19 @@ func CodexNativeHidden() map[string]bool {
 // CodexOrder is where each model of Codex's list goes when the user put
 // them in an order of their own on the Agents page (#855), by the slug
 // Codex knows it by — a ChatGPT account's own by its bare one, as the
-// backend lists it — and whether they did. A model it doesn't name keeps
-// its place after them.
+// backend lists it — and whether they did. A model it doesn't name goes
+// after the last of its provider's it does, as InOrder puts it
+// (orderPlaces); one with none of its provider's named keeps its place
+// after them all.
 func CodexOrder() (map[string]int, bool) {
-	order := ModelOrder("codex")
-	if len(order) == 0 {
+	es := catalogOf("codex")
+	idx, placed, ok := orderPlaces("codex", es)
+	if !ok {
 		return nil, false
 	}
-	at := make(map[string]int, len(order))
-	for i, id := range order {
-		at[id] = i
-	}
 	out := map[string]int{}
-	for _, e := range catalogOf("codex") {
-		i, ok := at[e.ID]
-		if !ok {
-			continue
-		}
+	for i, at := range idx[:placed] {
+		e := es[at]
 		slug := e.ID
 		if CodexOwn(e) {
 			slug = e.Model

@@ -13,6 +13,7 @@ import (
 	"net/http/httputil"
 	"net/url"
 	"os"
+	"path"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -21,6 +22,7 @@ import (
 	"github.com/klauspost/compress/gzhttp"
 
 	"github.com/hmjz100/blackpie/internal/gateway"
+	"github.com/hmjz100/blackpie/internal/lazyre"
 	"github.com/hmjz100/blackpie/internal/update"
 )
 
@@ -110,7 +112,7 @@ func StartWeb(addr, version string) (*Web, error) {
 	go w.srv.Serve(ln)
 	// Settings' AutoRestart: blackpie web runs on as the new version (#2096)
 	updates.autoRestart = func() bool {
-		if restartInto(true, false, "", true) {
+		if restartInto(true, false, "", true, false) {
 			quit()
 			return true
 		}
@@ -133,7 +135,7 @@ func (w *Web) ServesGateway() bool { return served.Load() != nil }
 func (w *Web) Wait() error {
 	<-w.quit
 	time.Sleep(200 * time.Millisecond) // the answer to the Quit gets out
-	w.srv.Close()
+	w.Close()
 	if !webReexec.Load() {
 		return nil
 	}
@@ -142,6 +144,15 @@ func (w *Web) Wait() error {
 		return err
 	}
 	return update.Reexec(exe, os.Args[1:], append(os.Environ(), webRunKey+"="+w.key))
+}
+
+// Close stops the web page and waits for this process's gateway to save its sessions.
+func (w *Web) Close() {
+	w.srv.Close()
+	// The gateway keeps idle Claude sessions as it ends. Wait for that
+	// before returning or replacing this process, or the next turn has
+	// to replay the whole conversation instead of resuming its session.
+	stopServing()
 }
 
 // webKeyMin is the shortest BLACKPIE_WEB_KEY taken: it is all that stands
@@ -201,12 +212,13 @@ func CheckWebKey(k string) error {
 func webGuard(cookie, key string, keep time.Duration, next http.Handler) http.Handler {
 	same := func(v string) bool { return subtle.ConstantTimeCompare([]byte(v), []byte(key)) == 1 }
 	signIn := func(rw http.ResponseWriter, r *http.Request, back string) {
+		prefix := webPathPrefix(r)
 		// Priority=High (Chrome's): the page's host is often an address
 		// other services share on other ports, and a browser keeps a
 		// limited number of cookies for one host, all ports together;
 		// past it Chrome drops the low and medium ones first (#2033)
-		rw.Header().Add("Set-Cookie", (&http.Cookie{Name: cookie, Value: key, Path: "/", HttpOnly: true, SameSite: http.SameSiteLaxMode, MaxAge: int(keep / time.Second)}).String()+"; Priority=High")
-		http.Redirect(rw, r, back, http.StatusSeeOther)
+		rw.Header().Add("Set-Cookie", (&http.Cookie{Name: cookie, Value: key, Path: prefix + "/", HttpOnly: true, SameSite: http.SameSiteLaxMode, MaxAge: int(keep / time.Second)}).String()+"; Priority=High")
+		http.Redirect(rw, r, prefix+back, http.StatusSeeOther)
 	}
 	return http.HandlerFunc(func(rw http.ResponseWriter, r *http.Request) {
 		// a plugin's page's files: a sandboxed frame's requests carry no
@@ -224,7 +236,7 @@ func webGuard(cookie, key string, keep time.Duration, next http.Handler) http.Ha
 			q.Del("k")
 			u := *r.URL
 			u.RawQuery = q.Encode()
-			signIn(rw, r, u.RequestURI())
+			signIn(rw, r, localPath(u.RequestURI()))
 			return
 		}
 		// what a phone's home screen reads to add the page as an app
@@ -282,11 +294,30 @@ var webAppFiles = map[string]bool{
 // webSignInPath takes the key pasted into the form a page turned away shows.
 const webSignInPath = "/_blackpie/sign-in"
 
-// localPath is back when it is a path on this server, else "/": the form's
-// return address never leads to another site, nor to the form's own.
+var webPrefixPath = lazyre.New(`^(/[a-zA-Z0-9._~-]+)+$`)
+
+// webPathPrefix is the public mount path stripped by the reverse proxy.
+// Only canonical paths safe in redirects, cookies and CSP are accepted.
+func webPathPrefix(r *http.Request) string {
+	vs := r.Header.Values("X-Forwarded-Prefix")
+	if len(vs) != 1 {
+		return ""
+	}
+	prefix := strings.TrimSuffix(vs[0], "/")
+	if !webPrefixPath.MatchString(prefix) || path.Clean(prefix) != prefix {
+		return ""
+	}
+	return prefix
+}
+
+// localPath keeps the form's return address inside this web mount.
 func localPath(back string) string {
 	u, err := url.Parse(back)
-	if err != nil || u.Scheme != "" || u.Host != "" || !strings.HasPrefix(back, "/") || strings.HasPrefix(back, "//") || strings.HasPrefix(back, "/\\") || u.Path == webSignInPath {
+	if err != nil || u.Scheme != "" || u.Host != "" || !strings.HasPrefix(back, "/") ||
+		strings.HasPrefix(u.Path, "//") || strings.Contains(u.Path, `\`) || u.Path == webSignInPath {
+		return "/"
+	}
+	if clean := path.Clean(u.Path); u.Path != clean && u.Path != clean+"/" {
 		return "/"
 	}
 	return back
@@ -303,7 +334,7 @@ func webTurnedAway(rw http.ResponseWriter, r *http.Request, back, why string) {
 <style>body{font:15px/1.5 system-ui,sans-serif;max-width:32em;margin:12vh auto;padding:0 16px;color:#222;background:#fafafa}@media(prefers-color-scheme:dark){body{color:#ddd;background:#1c1c1e}}input,button{font:inherit;padding:.4em .6em}input{width:100%%;box-sizing:border-box;margin:.5em 0}</style></head>
 <body><h1>blackpie web</h1><p>%s</p><p>Paste the key (BLACKPIE_WEB_KEY, or the k= in the link blackpie web printed when it started):</p>
 <form method="post" action="%s"><input type="hidden" name="back" value="%s"><input type="password" name="key" autocomplete="current-password" autofocus required><button type="submit">Sign in</button></form></body></html>`,
-		html.EscapeString(why), webSignInPath, html.EscapeString(back))
+		html.EscapeString(why), webPathPrefix(r)+webSignInPath, html.EscapeString(back))
 }
 
 // NetworkLinks are the links to the page, served on port, that other

@@ -39,7 +39,10 @@ func unregisterScheme(exe string) error {
 	if err := os.Remove(entry); err != nil {
 		return err
 	}
-	_ = os.Remove(filepath.Join(dataHome(), "icons", "hicolor", "256x256", "apps", "blackpie.png"))
+	icons := filepath.Join(dataHome(), "icons", "hicolor", "256x256", "apps")
+	_ = os.Remove(filepath.Join(icons, "blackpie.png"))
+	// the icon an older blackpie put there, under the name it used then
+	_ = os.Remove(filepath.Join(icons, "blackpie.png"))
 	return nil
 }
 

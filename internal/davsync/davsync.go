@@ -75,6 +75,13 @@ type Config struct {
 	Endpoint  string `json:"endpoint,omitempty"`
 	Region    string `json:"region,omitempty"`
 	PathStyle bool   `json:"pathStyle,omitempty"`
+	// Container is a container's address as the Azure portal gives it,
+	// a SAS token after it or not, which Configure and PreviewWith read
+	// into URL, Endpoint and Password (ParseAzureContainer): never saved.
+	// Azure Blob's Endpoint is its Blob service when it isn't the
+	// account's own at blob.core.windows.net, and Password its SAS token
+	// or account key.
+	Container string `json:"container,omitempty"`
 	// GitHub alone: an empty branch uses the repository's default branch.
 	Branch string `json:"branch,omitempty"`
 	Keys   bool   `json:"keys"`   // providers carry their API keys
@@ -177,6 +184,9 @@ func (c Config) Kind() string {
 	if c.S3() {
 		return "S3"
 	}
+	if c.Azure() {
+		return "Azure"
+	}
 	return "WebDAV"
 }
 
@@ -226,6 +236,54 @@ type state struct {
 	Replaced map[string]string `json:"replaced,omitempty"`
 	Own      map[string]bool   `json:"own,omitempty"`
 	Follow   bool              `json:"follow,omitempty"`
+	// Sending is a write of the backup under way (head/size/over/begin), so
+	// a write cut off mid-upload can be healed by the writer (#8129).
+	Sending *sending `json:"sending,omitempty"`
+}
+
+// sending is a write of the backup this computer began, told by its head.
+type sending struct {
+	Head  string `json:"head"`
+	N     int    `json:"n"`
+	Size  int    `json:"size"`
+	Over  string `json:"over,omitempty"`
+	Begin string `json:"begin,omitempty"`
+}
+
+func sendingOf(sealed []byte, over string) *sending {
+	i := bytes.Index(sealed, []byte(`"data"`))
+	if i < 0 {
+		return nil
+	}
+	n := i + len(`"data"`)
+	return &sending{Head: sum(sealed[:n]), N: n, Size: len(sealed), Over: over, Begin: string(sealed[:n])}
+}
+
+func (s *sending) cut(data []byte) bool {
+	if s == nil || len(data) >= s.Size {
+		return false
+	}
+	if len(data) >= s.N {
+		return sum(data[:s.N]) == s.Head
+	}
+	if s.Begin != "" {
+		return strings.HasPrefix(s.Begin, string(data))
+	}
+	return len(data) == 0 || backupHead(data)
+}
+
+type temps interface {
+	dropTemp(ctx context.Context, s *sending)
+}
+
+func (st *state) ended(ctx context.Context, d remote) {
+	if st.Sending == nil {
+		return
+	}
+	if t, ok := d.(temps); ok {
+		t.dropTemp(ctx, st.Sending)
+	}
+	st.Sending = nil
 }
 
 // blind is a write the server didn't check: the file it wrote (Sum), and
@@ -271,11 +329,21 @@ func Load() (Config, bool) {
 func Configure(c Config) error {
 	c.Other = nil // kept here, never given
 	c.Servers = nil
+	c, err := c.fromContainer()
+	if err != nil {
+		return err
+	}
 	c.URL, c.User = strings.TrimSpace(c.URL), strings.TrimSpace(c.User)
 	c.Endpoint, c.Region = strings.TrimSpace(c.Endpoint), strings.TrimSpace(c.Region)
 	c.Branch = strings.TrimSpace(c.Branch)
 	if !c.S3() { // WebDAV's own: nothing of an S3 setup left behind
-		c.Endpoint, c.Region, c.PathStyle = "", "", false
+		if !c.Azure() {
+			c.Endpoint = ""
+		}
+		c.Region, c.PathStyle = "", false
+	}
+	if c.Azure() { // a SAS token or key, no user; a SAS URL is its token
+		c.User, c.Password = "", azureToken(c.Password)
 	}
 	if !c.GitHub() {
 		c.Branch = ""
@@ -303,6 +371,9 @@ func Configure(c Config) error {
 				}
 				if c.S3() {
 					return fmt.Errorf("type the secret for the access key %s on %s: the one saved is only used with the server and key it was given for", c.User, c.server())
+				}
+				if c.Azure() {
+					return fmt.Errorf("type a SAS token or account key for %s: the one saved is only used with the storage account it was given for", c.server())
 				}
 				who := c.server()
 				if c.User != "" {
@@ -337,6 +408,9 @@ func Configure(c Config) error {
 		if c.S3() && c.Password == "" {
 			return fmt.Errorf("type the secret for the access key %s", c.User)
 		}
+		if c.Azure() && c.Password == "" {
+			return errors.New("Azure Blob sync needs a SAS token for the container, with Read, Add, Create, Write, Delete and List, or the storage account's key")
+		}
 		if c.Passphrase == "" {
 			return errors.New("sync needs a passphrase: the file is sealed with it before it leaves this computer")
 		}
@@ -348,6 +422,9 @@ func Configure(c Config) error {
 			// secret): with it, it could open the file
 			if c.S3() {
 				return errors.New("the passphrase is the access key's secret: the S3 server holds it, and could open the file with it. Pick a passphrase of its own")
+			}
+			if c.Azure() {
+				return errors.New("the passphrase is the SAS token or account key: Azure holds it, and could open the file with it. Pick a passphrase of its own")
 			}
 			return errors.New("the passphrase is the server's password: the server is sent the password, and could open the file with it. Pick a passphrase of its own")
 		}
@@ -371,9 +448,14 @@ func Check(c Config) error {
 }
 
 // server is the host c's password or secret goes with: the WebDAV
-// address's, or the S3 endpoint's (AWS's when none is given).
+// address's, the S3 endpoint's (AWS's when none is given), or the Azure
+// storage account's Blob service.
 func (c Config) server() string {
 	a := strings.TrimSpace(c.URL)
+	if c.Azure() {
+		account, _, _ := azureParts(c.URL)
+		a = azureEndpoint(c.Endpoint, account)
+	}
 	if c.S3() {
 		if strings.TrimSpace(c.Endpoint) == "" {
 			return "AWS"
@@ -420,6 +502,11 @@ func (c Config) sameAccount(o Config) bool {
 		a, ea := newGitHub(c)
 		b, eb := newGitHub(o)
 		return c.GitHub() && o.GitHub() && ea == nil && eb == nil && strings.EqualFold(a.repo, b.repo)
+	}
+	if c.Azure() || o.Azure() { // one storage account, whatever the container
+		ca, _, _ := azureParts(c.URL)
+		oa, _, _ := azureParts(o.URL)
+		return c.Azure() && o.Azure() && ca == oa && strings.EqualFold(azureEndpoint(c.Endpoint, ca), azureEndpoint(o.Endpoint, oa))
 	}
 	if c.S3() || o.S3() { // one access key at one endpoint, whatever the bucket
 		return c.S3() && o.S3() && strings.TrimSpace(c.User) == strings.TrimSpace(o.User) &&
@@ -471,13 +558,18 @@ type View struct {
 	PassphraseSet bool   `json:"passphraseSet,omitempty"`
 	Keys          bool   `json:"keys"`
 	Agents        bool   `json:"agents"`
-	Kind          string `json:"kind,omitempty"` // "webdav", "s3" or "github", when on
+	Kind          string `json:"kind,omitempty"` // "webdav", "s3", "github" or "azure", when on
 	Endpoint      string `json:"endpoint,omitempty"`
-	Region        string `json:"region,omitempty"`
-	PathStyle     bool   `json:"pathStyle,omitempty"`
-	Branch        string `json:"branch,omitempty"`
-	Library       bool   `json:"library"`
-	Usage         bool   `json:"usage,omitempty"`
+	// Container is Azure Blob's container as the portal names it, with
+	// its prefix and no token, and AccountKey whether the saved secret is
+	// the account's key rather than a SAS token (azureView)
+	Container  string `json:"container,omitempty"`
+	AccountKey bool   `json:"accountKey,omitempty"`
+	Region     string `json:"region,omitempty"`
+	PathStyle  bool   `json:"pathStyle,omitempty"`
+	Branch     string `json:"branch,omitempty"`
+	Library    bool   `json:"library"`
+	Usage      bool   `json:"usage,omitempty"`
 	// UsageError is why usage couldn't be shared the last time it was tried
 	UsageError string    `json:"usageError,omitempty"`
 	Last       time.Time `json:"last,omitzero"`
@@ -506,11 +598,13 @@ type View struct {
 
 // OtherView is the other kind's server as the Settings page shows it.
 type OtherView struct {
-	Kind        string `json:"kind"` // "webdav", "s3" or "github"
+	Kind        string `json:"kind"` // "webdav", "s3", "github" or "azure"
 	URL         string `json:"url"`
 	User        string `json:"user,omitempty"`
 	PasswordSet bool   `json:"passwordSet,omitempty"`
 	Endpoint    string `json:"endpoint,omitempty"`
+	Container   string `json:"container,omitempty"`
+	AccountKey  bool   `json:"accountKey,omitempty"`
 	Region      string `json:"region,omitempty"`
 	PathStyle   bool   `json:"pathStyle,omitempty"`
 	Branch      string `json:"branch,omitempty"`
@@ -546,18 +640,33 @@ func Status() View {
 	if c.Agents {
 		v.Own = ownFields(st)
 	}
+	v.Container, v.AccountKey = c.azureView()
 	if o := c.Other; o != nil {
 		v.Other = &OtherView{Kind: strings.ToLower(o.config().Kind()), URL: o.URL, User: o.User, PasswordSet: o.Password != "",
 			Endpoint: o.Endpoint, Region: o.Region, PathStyle: o.PathStyle, Branch: o.Branch}
+		v.Other.Container, v.Other.AccountKey = o.config().azureView()
 	}
 	for kind, s := range c.Servers {
 		if v.Servers == nil {
 			v.Servers = map[string]OtherView{}
 		}
-		v.Servers[kind] = OtherView{Kind: kind, URL: s.URL, User: s.User, PasswordSet: s.Password != "",
+		ov := OtherView{Kind: kind, URL: s.URL, User: s.User, PasswordSet: s.Password != "",
 			Endpoint: s.Endpoint, Region: s.Region, PathStyle: s.PathStyle, Branch: s.Branch}
+		ov.Container, ov.AccountKey = s.config().azureView()
+		v.Servers[kind] = ov
 	}
 	return v
+}
+
+// azureView is an Azure Blob setup's container address, as the Settings
+// form shows it, and whether its secret is the account's key; none for
+// another kind.
+func (c Config) azureView() (container string, accountKey bool) {
+	if !c.Azure() {
+		return "", false
+	}
+	_, key, _ := azureSecret(c.Password)
+	return c.AzureContainerURL(), key != nil
 }
 
 // Dismiss clears the notice, and with a restore's, its undo.
@@ -803,6 +912,9 @@ func collect(c Config) (backup.Bundle, error) {
 		s := settings.Load()
 		b.Settings = &s
 	}
+	// a provider kept on this computer (Provider.OnThisDevice: marked so,
+	// or on its loopback) never goes out
+	b.Providers, b.Order = provider.SyncedOnly(b.Providers, b.Order)
 	if !c.Agents {
 		b.Agents = nil
 	}
@@ -1134,8 +1246,14 @@ func syncOnce(ctx context.Context, c Config, st *state) error {
 	if follow {
 		after = nil
 	}
+	keepIDs, err := provider.KeptHere()
+	if err != nil {
+		return err
+	}
+	keep := withProviders(own, keepIDs)
 	L := hashesOwn(local, prev)
 	if unchanged {
+		st.ended(ctx, d) // the server's file is the one last read whole
 		if maps.Equal(L, st.Local) && !follow {
 			return nil // nothing changed on either side
 		}
@@ -1151,16 +1269,22 @@ func syncOnce(ctx context.Context, c Config, st *state) error {
 	rebuilt := false // a damaged server file replaced by this computer's merge
 	// push writes b over etag; were, as the parts on the server and here
 	// were before it, is kept when the write is blind
-	push := func(b backup.Bundle, etag string, were blind) error {
+	push := func(b backup.Bundle, etag, over string, were blind) error {
 		b.Created, b.App = time.Now().UTC(), "blackpie"
 		sealed, err := backup.Seal(b, c.Passphrase)
 		if err != nil {
 			return err
 		}
+		st.Sending = sendingOf(sealed, over)
+		saveState(*st)
 		v, err := d.put(ctx, sealed, etag)
+		if errors.Is(err, errChanged) {
+			st.ended(ctx, d)
+		}
 		if err != nil {
 			return err
 		}
+		st.Sending = nil
 		st.Sum, st.Server, st.Remote = sum(sealed), v, hashesOwn(b, after)
 		if v.Blind {
 			were.Sum = st.Sum
@@ -1169,8 +1293,15 @@ func syncOnce(ctx context.Context, c Config, st *state) error {
 		remember(sealed)
 		return nil
 	}
+	firstOver := ""
+	if data != nil && st.Sending != nil && st.Sending.Over == "" && st.Sending.cut(data) {
+		if len(data) > 0 {
+			keepDamaged(data)
+		}
+		data, firstOver = nil, ver.ETag
+	}
 	if data == nil { // nothing there yet: this computer's setup is the first
-		if err := push(withoutOwn(local, after), "", blind{}); err != nil {
+		if err := push(withoutOwn(local, after), firstOver, "", blind{}); err != nil {
 			return err
 		}
 		st.Own = after
@@ -1181,6 +1312,7 @@ func syncOnce(ctx context.Context, c Config, st *state) error {
 		return nil
 	}
 	if sum(data) == st.Sum && maps.Equal(L, st.Local) && !follow {
+		st.ended(ctx, d)
 		st.Server = ver
 		remember(data)
 		return nil // nothing changed on either side
@@ -1190,57 +1322,25 @@ func syncOnce(ctx context.Context, c Config, st *state) error {
 		return errors.New("the passphrase doesn't open the file on the server: it was sealed with another one; use the passphrase set on your other computers")
 	}
 	if err != nil {
-		// The server's file can't be read as a backup: a write a relay or
-		// tunnel cut short, or one damaged since. Failing here would stop
-		// every sync after, because this computer's own setup is fine and
-		// could never be pushed over the unreadable file. But rebuilding
-		// must not lose another computer's newer setup that the damaged
-		// write swallowed, so this is not a place to push this computer's
-		// bundle as it is. It is a place to fall back to the last good copy
-		// of the server's file — the one this computer read whole before it
-		// broke — and merge over it as a normal sync would. That needs three
-		// things to hold, and any one missing means the error stands:
-		//   - this computer has synced before (st.Local): a fresh one has no
-		//     last-good copy and no right to rebuild what it never saw;
-		//   - the cached copy is the file this sync hashed (sum == st.Sum),
-		//     so it is the version the damage replaced, not some older one;
-		//   - the body really reads as a damaged backup, not as some other
-		//     answer a server gave (a captive portal's page): a body that
-		//     isn't backup-shaped at all is its own error, never rebuilt.
-		// The merge then runs with the cached copy as the remote and the
-		// damaged file's ETag as the version to replace, so the push is
-		// still checked against the server and another computer's parts
-		// survive the way they would on any sync.
-		if !errors.Is(err, backup.ErrCorrupt) || st.Local == nil {
+		mine := st.Sending.cut(data) && st.Sending.Over == st.Sum
+		if !(errors.Is(err, backup.ErrCorrupt) || mine && errors.Is(err, backup.ErrNotBackup)) || st.Local == nil {
 			return described(c, data, err)
 		}
 		good := cached(st.Sum) // the version this computer last read whole
-		// The damaged body must be that version cut short — a prefix of it,
-		// which is what a relay that stops a long write leaves. But Seal
-		// writes with json.MarshalIndent, so every version starts with the
-		// same constant head up to the salt; a body cut inside that head is a
-		// prefix of every version, including an out-of-date computer's older
-		// cached copy. So the prefix check alone lets that computer rebuild
-		// and drop a newer one's data. Only a body reaching past the random
-		// fields — to the "data" key that follows them — is tied to the one
-		// version it was cut from. Requiring it keeps an out-of-date computer
-		// from rebuilding (its copy isn't the version that broke, so the body
-		// isn't its prefix and the error stands), and a body cut before the
-		// random fields stays an error for every computer, even the one that
-		// saw the good version: better to fail loud than rebuild blind. A
-		// sealed file holds a whole setup — hundreds of bytes at its very
-		// smallest — and a relay cuts a real write deep into the data, well
-		// past "data", so legit rebuilds still go.
-		if good == nil || !bytes.HasPrefix(good, data) || len(data) <= bytes.Index(good, []byte(`"data"`)) {
+		if good == nil || !mine && (!bytes.HasPrefix(good, data) || len(data) <= bytes.Index(good, []byte(`"data"`))) {
 			return described(c, data, err)
 		}
 		remote, err = backup.Open(good, c.Passphrase)
 		if err != nil {
 			return err
 		}
-		keepDamaged(data) // the unreadable body, kept aside before it is replaced
+		if len(data) > 0 {
+			keepDamaged(data) // the unreadable body, kept aside before it is replaced
+		}
 		data = good
 		rebuilt = true // push the merged result even if it matches the cached copy
+	} else {
+		st.ended(ctx, d) // the server's file reads whole
 	}
 	// R compares with the last sync as its hashes were; Rafter is the
 	// server's file as this sync leaves it read, both before the merge
@@ -1262,9 +1362,7 @@ func syncOnce(ctx context.Context, c Config, st *state) error {
 		switch {
 		case lc && !rc:
 			take(&merged, local, p)
-			if p == "agents" {
-				keepServersOwn(&merged, remote, own)
-			}
+			keepServersOwn(&merged, remote, keep, p)
 		case rc && !lc:
 			if first && p == "settings" {
 				keepUnseenGatewayKeys(&remote, local)
@@ -1276,9 +1374,7 @@ func syncOnce(ctx context.Context, c Config, st *state) error {
 		case lc && rc: // both: the newer stays
 			if changed(p, c.Keys).After(remote.Created) {
 				take(&merged, local, p)
-				if p == "agents" {
-					keepServersOwn(&merged, remote, own)
-				}
+				keepServersOwn(&merged, remote, keep, p)
 				there = append(there, p)
 			} else {
 				bringIn = append(bringIn, p)
@@ -1359,7 +1455,7 @@ func syncOnce(ctx context.Context, c Config, st *state) error {
 	// A rebuild always writes back: the server's file is the damaged one,
 	// so even a merge that matches the cached copy must replace it.
 	if rebuilt || !maps.Equal(M, R) {
-		if err := push(merged, etag, blind{Remote: R, Local: pending}); err != nil {
+		if err := push(merged, etag, st.Sum, blind{Remote: R, Local: pending}); err != nil {
 			return err
 		}
 	}

@@ -7,6 +7,7 @@ import (
 	"debug/buildinfo"
 	"fmt"
 	"io"
+	"iter"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -177,6 +178,11 @@ type Agent struct {
 	// first write (beforeBlackpie), puts them back as they were where what
 	// Disconnect left says the same. Disconnect runs it last.
 	Restore func() error
+	// Left, for an agent blackpie made something for outside its config
+	// (Claude Desktop's Claude Blackpie.app), takes that away once the user
+	// has disconnected it (Leave). A pause's or a quit's Disconnect, which
+	// connects it again after, leaves it.
+	Left func() error
 	// Join, for an agent that can have blackpie's models in its own list
 	// while it stays on the model it was on (Codex signed in with ChatGPT),
 	// connects it so, its model left as its own last pick; false where it
@@ -201,6 +207,12 @@ type Agent struct {
 	// its sign-in only as it opens, sends nothing on it till it is opened
 	// again (MasterYi on Discord).
 	AppOut func() bool
+	// DeskAt is when blackpie named its model list for the Codex app
+	// (model_catalog_json beside the ChatGPT sign-in), zero while none.
+	DeskAt func() time.Time
+	// DeskList is the models blackpie's list for the Codex app names now,
+	// "" while none or unreadable.
+	DeskList func() string
 	// HoldMatters reports Codex takes blackpie's models beside a ChatGPT
 	// sign-in, so that blackpie is its provider while the Codex app holds
 	// the account (out), or is that already: what the app holds is read
@@ -229,6 +241,12 @@ type Agent struct {
 	// no longer answers, and retry till blackpie is open again (Leon920717
 	// on X). The next start's Sync writes it again.
 	EndFailover func() error
+	// ThroughApp names the app whose settings put the agent on blackpie's
+	// gateway while it isn't connected on its own row: agy reads the
+	// Antigravity app's gateway and has no setting of its own to stay off
+	// it (agyThroughApp; KorwinTeo on X). "" when no app does. Only a row
+	// not connected reads it.
+	ThroughApp func() string
 	// Follow, for an agent whose own picker moves its main model where
 	// blackpie keeps other settings following it (Claude Code's /model and
 	// its tiers), brings those along to the model picked there. Run as the
@@ -244,6 +262,15 @@ type Agent struct {
 	// something else rewrote the config — or "" when it is all there
 	// (see Drift).
 	Check func() string
+	// Outside, for an agent something beyond the config blackpie writes can
+	// take past blackpie (an Antigravity whose file blackpie leaves for agy's
+	// sake, antigravityIn's held), says what does, or "" when nothing
+	// does. Setting the agent again by itself doesn't change that, so it
+	// is drift of its own kind, "outside", told how to fix rather than
+	// offered a Reconnect. Check is asked first: a config gone off is
+	// "unwired", which Rewire sets again on a port change whatever else
+	// holds.
+	Outside func() string
 	// LastUsed, for an agent that keeps a log of its own prompts, is when
 	// it was last used — each prompt a request the gateway should have
 	// seen, so one it didn't went round blackpie (see Drift). Zero if unknown.
@@ -353,11 +380,15 @@ type Agent struct {
 	binNot func(bin string) bool
 }
 
-// binsOwn says whether bin, as binAt or proc.FindTool found it, is the
-// agent's own command: binNot, when set, turns away what another program
-// puts there under the same name.
-func (a *Agent) binsOwn(bin string) bool {
-	return bin != "" && (a.binNot == nil || !a.binNot(bin))
+// ownBin is where the agent's own command is: the first of Bin's
+// programs, as binAt ranks them, that binNot doesn't turn away as another
+// program's (binPast). "" for an agent with no Bin, and when every one
+// found is another program's.
+func (a *Agent) ownBin() string {
+	if a.Bin == "" {
+		return ""
+	}
+	return binPast(binAt(a.Bin), a.Bin, a.binNot)
 }
 
 // Running reports whether a process whose command line matches any pattern
@@ -421,7 +452,7 @@ func (a *Agent) Detected() bool {
 	if a.sign != nil && a.sign() {
 		return true
 	}
-	if a.Bin != "" && a.binsOwn(binAt(a.Bin)) {
+	if a.ownBin() != "" {
 		return true
 	}
 	// one with no Bin, as its command's name is other tools' too, that
@@ -450,6 +481,44 @@ func binAt(name string) string {
 		return p
 	}
 	return proc.FindTool(name)
+}
+
+// binPast is first, the program a lookup found for the command name, when
+// not (nil: nothing) doesn't turn it away as some other program's, else
+// the next of name's programs this machine has that not doesn't: each
+// further folder of PATH, with every PATHEXT on Windows, then the folders
+// a user's tools are installed in and the registry's PATH (proc.FindTools).
+// A command name an editor or another tool also puts on PATH is not the
+// end of the search: VS Code's bin\copilot-shim before the GitHub Copilot
+// CLI's own folder on PATH had blackpie say the CLI wasn't installed, though
+// copilot.exe was there further down (ailinician on Discord, #3269); a
+// terminal running `copilot` would get the editor's launcher, but blackpie
+// runs the CLI by its path. "" when first is "" (nothing found), and when
+// every one is turned away. When first is not turned away it is the
+// answer, and nothing else is looked for.
+func binPast(first, name string, not func(string) bool) string {
+	for bin := range binsFrom(first, name) {
+		if not == nil || !not(bin) {
+			return bin
+		}
+	}
+	return ""
+}
+
+// binsFrom is first, then every other program this machine has for name,
+// in the order proc.FindTools ranks them; the others are looked for only
+// once first is passed over. Nothing when first is "".
+func binsFrom(first, name string) iter.Seq[string] {
+	return func(yield func(string) bool) {
+		if first == "" || !yield(first) {
+			return
+		}
+		for _, bin := range proc.FindTools(name) {
+			if bin != first && !yield(bin) {
+				return
+			}
+		}
+	}
 }
 
 // agentDir reports whether p is a folder an agent itself made. Skill

@@ -80,14 +80,20 @@ func ParseRefreshEvery(s string) (time.Duration, error) {
 const RemoteBlackpieEvery = "10m"
 
 // RefreshSchedule is the schedule the provider's list is fetched on, as
-// written: its user's, or a Remote blackpie's default (RemoteBlackpieEvery)
-// when its user set none; "" for only when asked.
+// written: its user's, or else a Remote blackpie's default
+// (RemoteBlackpieEvery) or an OpenCode Go or Zen provider's
+// (OpenCodeListEvery); "" for only when asked.
 func (p Provider) RefreshSchedule() string {
 	if !p.ownList() {
 		return ""
 	}
-	if strings.TrimSpace(p.RefreshEvery) == "" && p.IsRemoteBlackpie() {
-		return RemoteBlackpieEvery
+	if strings.TrimSpace(p.RefreshEvery) == "" {
+		switch {
+		case p.IsRemoteBlackpie():
+			return RemoteBlackpieEvery
+		case p.openCodeCatalog() != "":
+			return OpenCodeListEvery
+		}
 	}
 	return p.RefreshEvery
 }
@@ -135,8 +141,9 @@ func SetRefreshEvery(id, every string) error {
 	p.RefreshEvery = ""
 	if d > 0 {
 		p.RefreshEvery = strings.ToLower(strings.TrimSpace(every))
-	} else if p.IsRemoteBlackpie() {
-		// kept as said: none set is RemoteBlackpieEvery for a Remote blackpie
+	} else if p.IsRemoteBlackpie() || p.openCodeCatalog() != "" {
+		// kept as said: none set is RemoteBlackpieEvery for a Remote blackpie,
+		// OpenCodeListEvery at OpenCode Go or Zen
 		p.RefreshEvery = "off"
 	}
 	return Save(*p)

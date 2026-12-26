@@ -302,7 +302,10 @@ func codexIn(at place) *Agent {
 	// Codex takes on a switch to it. The models Codex used are among the
 	// first 100, which is all the Codex app reads (codexcat.Fit).
 	list := func() []byte {
-		return codexcat.CatalogUsed(blackpieModels("codex"), get("model_reasoning_effort"), usage.CodexUsed())
+		// with the bare slugs of a ChatGPT account's own models, which the
+		// reset after a takeover sets the model back to
+		// (codexcat.WithBareSlugs)
+		return codexcat.WithBareSlugs(codexcat.CatalogUsed(blackpieModels("codex"), get("model_reasoning_effort"), usage.CodexUsed()))
 	}
 	ownList := func() []byte {
 		cur, _ := edit.Read(catalogPath)
@@ -476,12 +479,14 @@ func codexIn(at place) *Agent {
 					return err
 				}
 			}
+			unstash(at.key("codex.desk_at"))
 			if err := os.Remove(deskPath); err != nil && !errors.Is(err, fs.ErrNotExist) {
 				return err
 			}
 			return nil
 		}
 		if c := get("model_catalog_json"); c != "" && !named {
+			unstash(at.key("codex.desk_at"))
 			if err := os.Remove(deskPath); err != nil && !errors.Is(err, fs.ErrNotExist) {
 				return err
 			}
@@ -494,17 +499,33 @@ func codexIn(at place) *Agent {
 		}
 		if !ok {
 			if named && deskGone() {
+				unstash(at.key("codex.desk_at"))
 				return edit.DelTOMLTop(path, "model_catalog_json")
 			}
 			return nil
 		}
+		// relisted: a named file now lists other models (a provider added
+		// or removed in blackpie, a model the backend lists now), or its
+		// models in another order (a provider or a model dragged), which
+		// the app's app-server, reading the file only as it starts, would
+		// show only at the app's next launch (ashh on Discord, twice)
+		relisted := false
 		if cur, err := edit.Read(deskPath); err != nil || string(cur) != string(b) {
 			if err := edit.WriteAtomic(deskPath, b); err != nil {
 				return err
 			}
+			relisted = named && deskNames(cur) != deskNames(b)
+		}
+		if named && relisted {
+			stash(map[string]string{at.key("codex.desk_at"): strconv.FormatInt(time.Now().UnixNano(), 10)})
 		}
 		if !named {
-			return edit.SetTOMLTop(path, edit.KV{Path: "model_catalog_json", Value: deskRef})
+			if err := edit.SetTOMLTop(path, edit.KV{Path: "model_catalog_json", Value: deskRef}); err != nil {
+				return err
+			}
+			if stashShared()[at.key("codex.desk_at")] == "" {
+				stash(map[string]string{at.key("codex.desk_at"): strconv.FormatInt(time.Now().UnixNano(), 10)})
+			}
 		}
 		return nil
 	}
@@ -621,6 +642,13 @@ func codexIn(at place) *Agent {
 	// requires_openai_auth = false is never blackpie's (it writes true or
 	// nothing): the user wrote it, to have the Codex app on blackpie with no
 	// ChatGPT account of its own (蛋仔 on Discord), and it stays.
+	// gatewayLogin: the Codex app, too, signs in through blackpie's gateway,
+	// never the ChatGPT account Codex's auth.json holds. A ChatGPT account
+	// added in blackpie writes that file for a Codex signed in to nothing
+	// (addLogin), and requires_openai_auth then gave the app that account,
+	// where it had been on blackpie's gateway (stonesfill on X): the accounts
+	// were meant only to serve blackpie's models, from the pool
+	gatewayLogin := func() bool { return stashShared()[at.key("codex.login")] == codexGatewayLogin }
 	ownNoAuth := func() bool {
 		t, _ := edit.GetTOMLTable(path, "model_providers."+blackpieID)
 		return t["requires_openai_auth"] == "false"
@@ -628,6 +656,10 @@ func codexIn(at place) *Agent {
 	openaiAuth := func() (want, known bool) {
 		if ownNoAuth() {
 			return false, false
+		}
+		// Always blackpie: no account for the app, whatever auth.json holds
+		if gatewayLogin() {
+			return false, true
 		}
 		signedIn, known := codexChatGPTKnown(dir)
 		if !known {
@@ -766,6 +798,16 @@ func codexIn(at place) *Agent {
 				log.Println("codex: moving blackpie's threads back:", err)
 			}
 		}
+		// then a paginated thread by its row alone, packed or not (bringOver's, and those
+		// started on blackpie): Codex reads its provider there, so none of
+		// a big history is copied to the trash or rewritten
+		retagged, err := sessions.RetagPagedCodexThreads(dir, blackpieID, to)
+		if len(retagged) > 0 {
+			log.Printf("codex: %d paginated thread(s) on blackpie moved back to %s, where Codex resumes them", len(retagged), to)
+		}
+		if err != nil {
+			log.Println("codex: moving blackpie's paginated threads back:", err)
+		}
 		moved, err := sessions.MoveCodexThreads(dir, blackpieID, to)
 		if len(moved) > 0 {
 			log.Printf("codex: %d thread(s) started on blackpie moved to %s, where Codex lists them", len(moved), to)
@@ -774,35 +816,70 @@ func codexIn(at place) *Agent {
 			log.Println("codex: moving blackpie's threads:", err)
 		}
 	}
+	// profileNamed are the provider tables a profile of config.toml names:
+	// the user's to pick, each left as it is
+	profileNamed := func(names []string) map[string]bool {
+		named := map[string]bool{}
+		for _, n := range names {
+			if strings.HasPrefix(n, "profiles.") {
+				if t, _ := edit.GetTOMLTable(path, n); t["model_provider"] != "" {
+					named[t["model_provider"]] = true
+				}
+			}
+		}
+		return named
+	}
 	// bringOver is bringBack the other way: while blackpie is Codex's
-	// provider, the threads Codex started on OpenAI before are listed
-	// where Codex is now. Codex's resume picker and the app's thread list
-	// show the threads of the provider Codex is on alone, so with blackpie
-	// its provider (no ChatGPT sign-in, an API key, blackpie API, an account
-	// out of its allowance) `codex resume` said "No sessions yet" over a
-	// history that was all there (notnico64 on Discord). They move
-	// using RelabelCodexThreads: those Codex has packed, a week after
-	// their last turn, stay on OpenAI, as a rewrite of every one would
-	// copy the whole history. Unequal-length provider names require an atomic
-	// copy of each plain rollout. bringBack moves them back as Codex leaves
-	// blackpie. Only OpenAI's, and only when Codex was on OpenAI before
-	// blackpie: threads of a provider of the user's (CC Switch's) stay, and
-	// so do OpenAI's when Codex was on another provider, whose threads
-	// bringBack would hand them to. None while a profile is chosen, whose
-	// provider is the one Codex lists, and none from a distro's Codex.
+	// provider, the threads Codex started on OpenAI (or the provider it was
+	// on before blackpie) are listed and resumed where Codex is now. Plain
+	// rollouts of equal id length move in place (RelabelCodexThreads),
+	// paginated threads move by their row alone at any age
+	// (RetagPagedCodexThreads), and packed or unequal-length rollouts of
+	// any age are rewritten with a copy kept (MovePackedCodexThreads /
+	// MoveRecentCodexThreads) up to packedBudget bytes a sync.
 	bringOver := func() {
 		if at.spell != nil || !asProvider() || sessions.CodexProviderIn(dir) != blackpieID {
 			return
 		}
-		if p := stashShared()[at.key("codex.provider")]; p != "" && p != "openai" {
+		from := cmp.Or(stashShared()[at.key("codex.provider")], "openai")
+		if from == blackpieID {
 			return
 		}
-		moved, err := sessions.RelabelCodexThreads(dir, "openai", blackpieID)
-		if len(moved) > 0 {
-			log.Printf("codex: %d thread(s) started on OpenAI moved to blackpie, where Codex lists them now", len(moved))
+		if from != "openai" {
+			names, _ := edit.TOMLTables(path)
+			if profileNamed(names)[from] {
+				return
+			}
+		}
+		if len(from) == len(blackpieID) {
+			moved, err := sessions.RelabelCodexThreads(dir, from, blackpieID)
+			if len(moved) > 0 {
+				log.Printf("codex: %d thread(s) started on %s moved to blackpie, where Codex lists them now", len(moved), from)
+			}
+			if err != nil {
+				log.Printf("codex: moving %s's threads to blackpie: %v", from, err)
+			}
+		}
+		// every paginated thread by its row, of any age: Codex resumes
+		// one on the provider its row names (Parry_Moody and Cyrus on
+		// Discord, whose old OpenAI threads the file moves below left)
+		retagged, err := sessions.RetagPagedCodexThreads(dir, from, blackpieID)
+		if len(retagged) > 0 {
+			log.Printf("codex: %d paginated thread(s) started on %s moved to blackpie, where Codex resumes them now", len(retagged), from)
 		}
 		if err != nil {
-			log.Println("codex: moving OpenAI's threads to blackpie:", err)
+			log.Printf("codex: moving %s's paginated threads to blackpie: %v", from, err)
+		}
+		move := sessions.MovePackedCodexThreads
+		if len(from) != len(blackpieID) {
+			move = sessions.MoveRecentCodexThreads
+		}
+		packed, _, err := move(dir, from, blackpieID, time.Time{}, packedBudget)
+		if len(packed) > 0 {
+			log.Printf("codex: %d thread(s) started on %s rewritten onto blackpie, where Codex resumes them now", len(packed), from)
+		}
+		if err != nil {
+			log.Printf("codex: moving %s's threads to blackpie: %v", from, err)
 		}
 	}
 	// mirrorsTaken are the mirrors takeMirrors pointed at blackpie (#1796)
@@ -825,19 +902,6 @@ func codexIn(at place) *Agent {
 		}
 		u := t["base_url"]
 		return u == "" || (u == at.codexURL() && (stashShared()[at.key("codex.mirror_failover")] == p || slices.Contains(mirrorsTaken(), p)))
-	}
-	// profileNamed are the provider tables a profile of config.toml names:
-	// the user's to pick, each left as it is
-	profileNamed := func(names []string) map[string]bool {
-		named := map[string]bool{}
-		for _, n := range names {
-			if strings.HasPrefix(n, "profiles.") {
-				if t, _ := edit.GetTOMLTable(path, n); t["model_provider"] != "" {
-					named[t["model_provider"]] = true
-				}
-			}
-		}
-		return named
 	}
 	// The provider tables in Codex's config a reopened thread goes to,
 	// each one's base URL by its id: CC Switch's, and any other a Codex
@@ -880,6 +944,80 @@ func codexIn(at place) *Agent {
 		}
 		return out
 	}
+	// filedTables is the provider ids config.toml has had a table of
+	// that blackpie didn't write (noteTables), kept in the stash
+	filedTables := func() []string {
+		var ids []string
+		json.Unmarshal([]byte(stashShared()[at.key("codex.filed_tables")]), &ids)
+		return ids
+	}
+	// noteTables records the provider tables config.toml has now that
+	// aren't putThreadTables', for putThreadTables to tell a table that
+	// was in the file and is gone from one that never was
+	noteTables := func(providers map[string]any) {
+		ids := filedTables()
+		n := len(ids)
+		for id, v := range providers {
+			if id == blackpieID || codexBuiltinProvider[id] || codexThreadTableOurs(id, v) || slices.Contains(ids, id) {
+				continue
+			}
+			ids = append(ids, id)
+		}
+		if len(ids) == n {
+			return
+		}
+		slices.Sort(ids)
+		b, _ := json.Marshal(ids)
+		stash(map[string]string{at.key("codex.filed_tables"): string(b)})
+	}
+	// threadTableFor says whether putThreadTables may write a table for
+	// the provider id a thread names: CC Switch's own ids, and one
+	// config.toml had a table of. Another app can start Codex with a
+	// provider of its own on the command line (T3 Code's
+	// openai_token_sharing, `-c model_providers.openai_token_sharing=
+	// {…, auth = {command = …}}`), and its threads name that id while
+	// config.toml never had it. A table blackpie wrote for it was merged
+	// with the app's -c one, and Codex refused the config: "provider auth
+	// cannot be combined with experimental_bearer_token" (JsonParser on
+	// X). Such an id is the app's, never blackpie's to write.
+	threadTableFor := func(id string) bool {
+		return ccSwitchProvider.MatchString(id) || slices.Contains(filedTables(), id)
+	}
+	// dropStrayTables takes out a table putThreadTables wrote, by an
+	// older blackpie, for an id threadTableFor no longer gives one: as
+	// written, with blackpie's key, nothing of the user's in it
+	dropStrayTables := func(providers map[string]any) error {
+		names, _ := edit.TOMLTables(path)
+		named := profileNamed(names)
+		for id, v := range providers {
+			// one Codex or a profile is on is the user's, however made
+			if threadTableFor(id) || !codexThreadTableOurs(id, v) || !slices.Contains(names, "model_providers."+id) || named[id] || get("model_provider") == id {
+				continue
+			}
+			if slices.ContainsFunc(names, func(n string) bool { return strings.HasPrefix(n, "model_providers."+id+".") }) {
+				continue
+			}
+			if err := edit.DelTOMLTable(path, "model_providers."+id); err != nil {
+				return err
+			}
+			log.Printf("codex: took out [model_providers.%s], written by an older blackpie for threads another app starts on its own provider", id)
+		}
+		return nil
+	}
+	// tidyTables notes config.toml's provider tables and drops the stray
+	// ones; a config that doesn't parse is left alone
+	tidyTables := func() error {
+		doc, err := codexTopOf(path)
+		if err != nil {
+			return nil
+		}
+		providers, _ := doc.ModelProviders.(map[string]any)
+		if len(providers) == 0 {
+			return nil
+		}
+		noteTables(providers)
+		return dropStrayTables(providers)
+	}
 	// putThreadTables writes a table for each provider a Codex thread was
 	// started on that config.toml has none of, pointed at blackpie. The
 	// Codex app resumes a thread on its own provider, and without that
@@ -887,8 +1025,13 @@ func codexIn(at place) *Agent {
 	// a thread started through CC Switch reopened after CC Switch rewrote
 	// config.toml without its table (#1372). Codex's built-in providers
 	// need none, and blackpie's own is putProvider's. A table written so
-	// stays, as blackpie's own does, for the threads that name it.
+	// stays, as blackpie's own does, for the threads that name it. Only for
+	// a table config.toml lost (threadTableFor): an id another app gives
+	// Codex on its command line is that app's.
 	putThreadTables := func() error {
+		if err := tidyTables(); err != nil {
+			return err
+		}
 		// the providers config.toml has, however spelled (a table, inline,
 		// dotted keys); one that doesn't parse is left alone
 		doc, err := codexTopOf(path)
@@ -900,7 +1043,7 @@ func codexIn(at place) *Agent {
 			return nil
 		}
 		for _, id := range sessions.CodexThreadProviders(dir) {
-			if _, ok := providers[id]; ok || id == blackpieID || codexBuiltinProvider[id] {
+			if _, ok := providers[id]; ok || id == blackpieID || codexBuiltinProvider[id] || !threadTableFor(id) {
 				continue
 			}
 			if err := edit.SetTOMLTable(path, "model_providers."+id,
@@ -1024,8 +1167,9 @@ func codexIn(at place) *Agent {
 		return nil
 	}
 	// api: the user wants blackpie as Codex's provider even while Codex is
-	// signed in to ChatGPT
-	api := func() bool { return stashShared()[at.key("codex.login")] == "api" }
+	// signed in to ChatGPT: blackpie API, or Always blackpie, which is that
+	// with the Codex app on no ChatGPT account of its own (gatewayLogin)
+	api := func() bool { return codexAPILogin(stashShared()[at.key("codex.login")]) }
 	// out reports whether the Codex app holds the ChatGPT account Codex is
 	// signed in to (codexUsedUp), for blackpie to become Codex's provider
 	// while it does (#540): never with the sign-in kept on ChatGPT
@@ -1200,7 +1344,9 @@ func codexIn(at place) *Agent {
 		}
 		return viaBase() && s[at.key("codex.failover")] == "1"
 	}
-	modelOptions := func(withBlackpie bool) []Option {
+	// modelOptions is what a model field of Codex's offers, keep the value
+	// that field is set to
+	modelOptions := func(withBlackpie bool, keep string) []Option {
 		var own []Option
 		// each of Codex's own says which way it goes, as Claude Code's do:
 		// to its provider directly, or through blackpie while routed by the
@@ -1237,6 +1383,15 @@ func codexIn(at place) *Agent {
 			own = say(group(p, options(catalog.Codex(), "")))
 		} else {
 			own = codexInBlackpie(say(group("OpenAI", options(ownCodex(), ""))))
+			// through blackpie, Codex lists the account's models the user
+			// left in its list on the Agents page (CodexNativeHidden), and
+			// its picker here offers those alone, but for the one the field
+			// is set to: it offered every one via blackpie while Codex's
+			// /model and the Codex app showed three, and the user took the
+			// ones ticked here for Codex's (n1ght-ow, #9219)
+			if off := provider.CodexNativeHidden(); through && len(off) > 0 {
+				own = slices.DeleteFunc(own, func(o Option) bool { return off[o.Value] && o.Value != keep })
+			}
 			// with blackpie Codex's provider (blackpie API, or a blackpie model
 			// picked with no ChatGPT sign-in beside it), Codex's own models
 			// are reached through blackpie on a ChatGPT account there: picked
@@ -1290,17 +1445,22 @@ func codexIn(at place) *Agent {
 		if err := dropProvider(); err != nil {
 			return "", err
 		}
-		was := unstash(at.key("codex.model"))
+		// the originals are read and stay stashed until the write that puts
+		// them back has gone through: one that fails leaves them stashed
+		// for the next try (#4258). The model is the caller's to take out:
+		// its write, where there is one, comes after unroute.
+		peeked := peek(at.key("codex.model"), at.key("codex.provider"), at.key("codex.catalog"), at.key("codex.effort_set"), at.key("codex.effort"))
+		was := peeked[at.key("codex.model")]
 		// what was there before blackpie is put back only where blackpie's
 		// change still stands: a key the user set by hand since keeps
 		// theirs (yhwangl on X)
 		var back []edit.KV
-		if p := unstash(at.key("codex.provider")); p != "" && p != blackpieID && get("model_provider") == "" {
+		if p := peeked[at.key("codex.provider")]; p != "" && p != blackpieID && get("model_provider") == "" {
 			back = append(back, edit.KV{Path: "model_provider", Value: p})
 		}
 		// the catalog of the user's own put back while its file is there:
 		// one removed since would keep Codex from loading its config
-		if c := unstash(at.key("codex.catalog")); c != "" && !ownCatalog(c) && !deskCatalog(c) && !theirListGone(c) && (get("model_catalog_json") == "" || deskCatalog(get("model_catalog_json"))) {
+		if c := peeked[at.key("codex.catalog")]; c != "" && !ownCatalog(c) && !deskCatalog(c) && !theirListGone(c) && (get("model_catalog_json") == "" || deskCatalog(get("model_catalog_json"))) {
 			back = append(back, edit.KV{Path: "model_catalog_json", Value: c})
 		}
 		// the effort, where it is still one blackpie set: picked on the
@@ -1311,13 +1471,13 @@ func codexIn(at place) *Agent {
 			id = "codex"
 		}
 		ours := map[string]bool{"": true}
-		if set := unstash(at.key("codex.effort_set")); set != "" {
+		if set := peeked[at.key("codex.effort_set")]; set != "" {
 			ours[set] = true
 		}
 		if r := appliedOf(id).Fields["effort"]; r != "" {
 			ours[r] = true
 		}
-		if e := unstash(at.key("codex.effort")); e != "" && ours[get("model_reasoning_effort")] {
+		if e := peeked[at.key("codex.effort")]; e != "" && ours[get("model_reasoning_effort")] {
 			back = append(back, edit.KV{Path: "model_reasoning_effort", Value: e})
 		}
 		if len(back) > 0 {
@@ -1325,10 +1485,24 @@ func codexIn(at place) *Agent {
 				return "", err
 			}
 		}
+		// what was put back is taken out of the stash; the model stays for
+		// the caller's write
+		taken := make(map[string]string, len(peeked))
+		for k, v := range peeked {
+			if k != at.key("codex.model") {
+				taken[k] = v
+			}
+		}
+		forgetValues(taken)
 		return was, nil
 	}
 	set := func(v string) error {
 		if v == "" {
+			// a stray table of an older blackpie's goes with a Disconnect
+			// too, an uninstall's or a quit's: no Sync may come after
+			if err := tidyTables(); err != nil {
+				return err
+			}
 			if err := dropSubagent(); err != nil {
 				return err
 			}
@@ -1469,6 +1643,9 @@ func codexIn(at place) *Agent {
 		if err := edit.SetTOMLTop(path, edit.KV{Path: "model", Value: v}); err != nil {
 			return err
 		}
+		// the user's pick replaces the model the stash kept: given up once
+		// the write has gone through (#4258)
+		forget(at.key("codex.model"))
 		if err := failover(); err != nil {
 			return err
 		}
@@ -1563,6 +1740,26 @@ func codexIn(at place) *Agent {
 		// app was meant to be in its API state (#2267)
 		Joined: func() bool { return joined() && !asProvider() },
 		AppOut: func() bool { return asProvider() && !api() && chatGPT() && stashShared()[at.key("codex.out")] == "1" },
+		DeskAt: func() time.Time {
+			if !deskCatalog(get("model_catalog_json")) {
+				return time.Time{}
+			}
+			n, err := strconv.ParseInt(stashShared()[at.key("codex.desk_at")], 10, 64)
+			if err != nil || n <= 0 {
+				return time.Time{}
+			}
+			return time.Unix(0, n)
+		},
+		DeskList: func() string {
+			if !deskCatalog(get("model_catalog_json")) {
+				return ""
+			}
+			b, err := edit.Read(deskPath)
+			if err != nil {
+				return ""
+			}
+			return deskNames(b)
+		},
 		HoldMatters: func() bool {
 			return stashShared()[at.key("codex.login")] == "" && chatGPT() &&
 				(viaBase() || asProvider() && stashShared()[at.key("codex.out")] == "1")
@@ -1584,6 +1781,11 @@ func codexIn(at place) *Agent {
 			return ""
 		},
 		Sync: func() error {
+			// a table an older blackpie wrote for another app's provider
+			// goes, wired or not: Codex refuses its config with it
+			if err := tidyTables(); err != nil {
+				return err
+			}
 			// after the sync, which may have put Codex back beside its
 			// sign-in or made blackpie its provider, and whatever it failed at
 			defer bringOver()
@@ -1702,6 +1904,15 @@ func codexIn(at place) *Agent {
 			if wired() && viaBase() && !hasProvider() {
 				if err := putProvider(); err != nil {
 					return err
+				}
+			}
+			// in a distro, the base URL blackpie wrote where the distro
+			// doesn't reach blackpie now follows it (codexWSLStale)
+			if wired() {
+				if u := get("openai_base_url"); codexWSLStale(at, u) {
+					if err := edit.SetTOMLTop(path, edit.KV{Path: "openai_base_url", Value: at.codexURL()}); err != nil {
+						return err
+					}
 				}
 			}
 			// CC Switch's tables, left from before blackpie took them over
@@ -1833,7 +2044,7 @@ func codexIn(at place) *Agent {
 				Key: "model", Label: "model",
 				Get:     func() string { return get("model") },
 				Set:     set,
-				Options: func(map[string]string) []Option { return modelOptions(true) },
+				Options: func(map[string]string) []Option { return modelOptions(true, get("model")) },
 			},
 			{
 				Key: "effort", Label: "effort",
@@ -1884,7 +2095,10 @@ func codexIn(at place) *Agent {
 					}
 					return dropSubEffort()
 				},
-				Options: func(map[string]string) []Option { return modelOptions(routed()) },
+				Options: func(map[string]string) []Option {
+					v, _ := subagent()
+					return modelOptions(routed(), v)
+				},
 			},
 			{
 				// the model blackpie puts every subagent on, whatever the
@@ -1918,7 +2132,7 @@ func codexIn(at place) *Agent {
 				},
 				Options: func(map[string]string) []Option {
 					var out, groups []Option
-					for _, e := range provider.CodexSubagentModels() {
+					for _, e := range provider.CodexSubagentPicks() {
 						if e.Group != "" {
 							groups = append(groups, Option{Value: e.ID, Label: e.Name, Note: "routing group · via blackpie",
 								Icon: e.Provider.Icon, Icons: e.Icons, Group: RoutingGroups, Ref: e.ID})
@@ -1975,7 +2189,10 @@ func codexIn(at place) *Agent {
 					}
 					return nil
 				},
-				Options: func(map[string]string) []Option { return modelOptions(routed()) },
+				Options: func(map[string]string) []Option {
+					v, _ := memories()
+					return modelOptions(routed(), v)
+				},
 			},
 			{
 				// how Codex takes blackpie's models: beside its ChatGPT
@@ -1991,19 +2208,19 @@ func codexIn(at place) *Agent {
 				Key: "login", Label: "sign-in", Quiet: true,
 				Get: func() string { return stashShared()[at.key("codex.login")] },
 				Set: func(v string) error {
-					if v != "" && v != "api" && v != "chatgpt" {
-						return fmt.Errorf("sign-in is api, chatgpt or empty (ChatGPT), not %q", v)
+					if v != "" && v != "api" && v != codexGatewayLogin && v != "chatgpt" {
+						return fmt.Errorf("sign-in is api, gateway, chatgpt or empty (ChatGPT), not %q", v)
 					}
 					stash(map[string]string{at.key("codex.login"): v})
 					m := get("model")
 					switch {
-					case v != "api" && codexOwnOf(m) != "":
+					case !codexAPILogin(v) && codexOwnOf(m) != "":
 						// back beside the sign-in, Codex's own model goes to
 						// OpenAI itself again, not by a hop through blackpie
 						return set(codexOwnOf(m))
 					case isBlackpie(m):
 						return set(m)
-					case v == "api" && codexOwnViaBlackpie(m) != "":
+					case codexAPILogin(v) && codexOwnViaBlackpie(m) != "":
 						// blackpie API on one of Codex's own models: wired as
 						// for blackpie's, so its models are in Codex's picker
 						return set(m)
@@ -2015,6 +2232,7 @@ func codexIn(at place) *Agent {
 						{Value: "", Label: "ChatGPT", Note: "blackpie's models join Codex's own; Codex stays signed in to ChatGPT, and while the Codex app blocks its account (out of allowance, no credits left) blackpie is Codex's provider, so the app still sends"},
 						{Value: "chatgpt", Label: "Always ChatGPT", Note: "as ChatGPT, and kept so while the Codex app blocks its account: blackpie never becomes Codex's provider. The Codex app may then send nothing till the account has room; Codex CLI goes on through blackpie"},
 						{Value: "api", Label: "blackpie API", Note: "blackpie is Codex's provider, with blackpie's models only; the Codex app keeps its ChatGPT account (its chats, projects and Chrome control) while the account has room"},
+						{Value: codexGatewayLogin, Label: "Always blackpie", Note: "blackpie is Codex's provider for good, with blackpie's models only: nothing switches at the limit or the reset. The Codex app signs in through blackpie's gateway too, and ChatGPT accounts added in blackpie serve it through blackpie's models and routing groups. The app has none of its ChatGPT chats, projects or Chrome control"},
 					}
 				},
 			},
@@ -2025,9 +2243,39 @@ func codexIn(at place) *Agent {
 	if at.spell == nil {
 		a.reach = at.base
 		a.viaProxy = func() (bool, bool, string, string) { return codexThroughProxy(path, at.gw()) }
-		a.move = func(from, to string) error { return codexMoveGateway(path, from, to) }
 	}
+	// in a distro too: its way to Windows moves (wslFindVia)
+	a.move = func(from, to string) error { return codexMoveGateway(path, from, to) }
 	return a
+}
+
+// codexGatewayLogin is Codex's sign-in field set to Always blackpie (labelled
+// "blackpie gateway" before #6140): blackpie API with the Codex app on blackpie's
+// gateway rather than a ChatGPT account, so nothing switches at the limit
+// or the reset.
+const codexGatewayLogin = "gateway"
+
+// codexAPILogin is whether the sign-in field v has blackpie as Codex's
+// provider whatever its sign-in: blackpie API or Always blackpie.
+func codexAPILogin(v string) bool { return v == "api" || v == codexGatewayLogin }
+
+// packedBudget bounds bringOver's move of the threads it rewrites: 128 MB
+// of them a call, newest first. A var for a test.
+var packedBudget int64 = 128 << 20
+
+// codexThreadTableOurs says whether config.toml's provider id, decoded as
+// v, is the table putThreadTables writes: name, base_url, wire_api
+// "responses" and blackpie's key, and nothing else.
+func codexThreadTableOurs(id string, v any) bool {
+	t, ok := v.(map[string]any)
+	if !ok || len(t) != 4 {
+		return false
+	}
+	name, _ := t["name"].(string)
+	wire, _ := t["wire_api"].(string)
+	key, _ := t["experimental_bearer_token"].(string)
+	_, url := t["base_url"].(string)
+	return name == id && wire == "responses" && url && ourKey(key)
 }
 
 // ccSwitchProvider matches the ids of the provider tables CC Switch writes
@@ -2273,6 +2521,34 @@ func codexKeptGateway(path string) string {
 	return cmp.Or(kept(base, gateway.CodexPath), table, gateway.URL())
 }
 
+// codexWSLStale says u, the openai_base_url of Codex in a distro, is
+// blackpie's gateway where the distro doesn't reach it now: its own
+// 127.0.0.1 under NAT, where that is the distro, not Windows, or an address
+// it reached Windows at before (a via let go, an older WSL network). Sync
+// keeps only an empty one up to date while blackpie is Codex's provider, and
+// a move only one at the address moved from, so CyberCaius's (Discord)
+// kept http://127.0.0.1:3425/backend-api/codex in Debian-Trixie under NAT
+// beside a base_url on the via: a thread on Codex's built-in provider went
+// nowhere. One with a path of its own before blackpie's is the user's proxy's.
+func codexWSLStale(at place, u string) bool {
+	if at.wsl == nil {
+		return false
+	}
+	base, ok := strings.CutSuffix(strings.TrimSuffix(strings.TrimSpace(u), "/"), gateway.CodexPath)
+	if !ok || base == at.gw() {
+		return false
+	}
+	p, err := url.Parse(base)
+	if err != nil || p.Scheme != "http" || p.Path != "" || p.User != nil || p.RawQuery != "" || p.Fragment != "" {
+		return false
+	}
+	if h := p.Hostname(); h == "localhost" || net.ParseIP(h).IsLoopback() {
+		// the distro's own: Windows' only where WSL relays it
+		return offLoopback(at.gw()) && p.Port() == gateway.Port()
+	}
+	return wslHost(base)
+}
+
 // codexMoveGateway points Codex's config at to where it names blackpie's
 // gateway at from: openai_base_url and [model_providers.blackpie]'s
 // base_url, each only when it is at from; anything else is the user's.
@@ -2398,6 +2674,69 @@ func RelayOpenCodex() error {
 		return nil
 	}
 	return startRelay(u.Host, pids)
+}
+
+// deskNames is what the picker of an app-server reading the list b for
+// the Codex app shows: the models it lists, in its order (priority, then
+// place in the file), then the hidden ones, sorted; "" for one that can't
+// be read. A model added, removed, shown, hidden or moved is another
+// list; its efforts, names and text changing are not, and wait for the
+// app-server's next launch.
+//
+// A model's speeds are what the app offers for it too: its Fast button
+// shows only for a model whose entry has a fast tier, read as the
+// app-server starts. Serves Fast ticked for a provider's model in blackpie
+// gave its entry the tier, and the running app showed no Fast for it
+// (wxkwxk666 on X), so a model's speeds changing is another list.
+func deskNames(b []byte) string {
+	type entry struct {
+		Slug       string `json:"slug"`
+		Visibility string `json:"visibility"`
+		Priority   int    `json:"priority"`
+		Tiers      []struct {
+			ID string `json:"id"`
+		} `json:"service_tiers"`
+		Speeds []string `json:"additional_speed_tiers"`
+	}
+	// name is a model's slug, with its speeds after a tab when it has any
+	name := func(m entry) string {
+		var speeds []string
+		for _, t := range m.Tiers {
+			speeds = append(speeds, t.ID)
+		}
+		speeds = append(speeds, m.Speeds...)
+		if len(speeds) == 0 {
+			return m.Slug
+		}
+		slices.Sort(speeds)
+		return m.Slug + "\t" + strings.Join(slices.Compact(speeds), ",")
+	}
+	var l struct {
+		Models []entry `json:"models"`
+	}
+	if json.Unmarshal(b, &l) != nil {
+		return ""
+	}
+	var listed []entry
+	var hidden []string
+	for _, m := range l.Models {
+		if m.Visibility == "hide" {
+			hidden = append(hidden, name(m))
+		} else {
+			listed = append(listed, m)
+		}
+	}
+	slices.SortStableFunc(listed, func(a, b entry) int { return cmp.Compare(a.Priority, b.Priority) })
+	slices.Sort(hidden)
+	names := make([]string, 0, len(l.Models)+1)
+	for _, m := range listed {
+		names = append(names, name(m))
+	}
+	// the hidden ones after a line of their own: one shown or hidden is
+	// another list too
+	names = append(names, "")
+	names = append(names, hidden...)
+	return strings.Join(names, "\n")
 }
 
 // startRelay and codexPIDs are vars so tests start no relay and list

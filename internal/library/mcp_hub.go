@@ -106,7 +106,8 @@ func ServerHub(name string, direct bool) (*Result, error) {
 // another machine (a WSL distro under NAT, a computer on the LAN).
 func hubServerFor(t *Target) *Server {
 	base := strings.TrimRight(gatewayOf(t), "/")
-	s := &Server{Name: HubEntry, Transport: "http", URL: base + gateway.HubMCPPath + url.PathEscape(t.Agent.ID)}
+	// twins share one entry, for the first of them by id (twins.go)
+	s := &Server{Name: HubEntry, Transport: "http", URL: base + gateway.HubMCPPath + url.PathEscape(hubID(t))}
 	if k := agent.KeyAt(base); k != gateway.Token {
 		s.Headers = map[string]string{"Authorization": "Bearer " + k}
 	}
@@ -158,7 +159,7 @@ func (l *Library) hubFor(t *Target, a *Applied, entries map[string]map[string]an
 	if l.server(HubEntry) != nil {
 		return nil, hubTaken
 	}
-	if _, ok := entries[HubEntry]; ok && !slices.Contains(a.MCP, HubEntry) {
+	if _, ok := entries[HubEntry]; ok && !slices.Contains(a.MCP, HubEntry) && !l.sharerWrote(t, HubEntry) {
 		return nil, hubOwn
 	}
 	if err := t.MCP.foreign(entries[HubEntry]); err != nil {
@@ -195,6 +196,16 @@ func hubServers(agentID string) []*Server {
 	}
 	sort.SliceStable(out, func(i, j int) bool { return out[i].Name < out[j].Name })
 	return out
+}
+
+// hereOnly is whether s acts as this computer's user beyond what its
+// tools' arguments say: blackpie's image and sessions servers.
+func hereOnly(s *Server) bool { return isSelf(s) || isSessions(s) }
+
+// isSessions is whether s is blackpie's own sessions server (`blackpie mcp
+// sessions`), which reads this computer's user's conversations.
+func isSessions(s *Server) bool {
+	return !s.Remote() && len(s.Args) >= 2 && s.Args[0] == "mcp" && s.Args[1] == "sessions"
 }
 
 func (theHub) Tools(ctx context.Context, agentID string) []gateway.HubTool {
@@ -249,10 +260,29 @@ func (theHub) Call(ctx context.Context, agentID, server, tool string, args json.
 	if isSelf(s) {
 		meta = imageMeta(gateway.HubCallerOf(ctx))
 	}
+	if c := gateway.HubCallerOf(ctx); c.Session != "" && keepsSession(s) {
+		if meta == nil {
+			meta = map[string]any{}
+		}
+		meta[gateway.HubSessionMeta] = c.Session
+	}
 	if s.Plugin != "" {
 		return pluginHubCall(ctx, agentID, s, tool, args)
 	}
 	return backendOf(s).call(ctx, tool, args, meta)
+}
+
+// keepsSession is whether s is told which of the hub's callers a call is
+// from: Blackpie Browser, which works in a tab of each caller's own (one
+// process serves every agent behind the hub, so its own session would be
+// all of theirs), and another blackpie's router, which passes it on to its
+// Blackpie Browser. No other server is sent it.
+func keepsSession(s *Server) bool {
+	if s.Remote() {
+		u, err := url.Parse(s.URL)
+		return err == nil && strings.HasPrefix(u.Path, gateway.HubMCPAll)
+	}
+	return len(s.Args) >= 2 && s.Args[0] == "mcp" && s.Args[1] == "browser"
 }
 
 // imageMeta is the _meta a call of blackpie's image server is made with:
@@ -320,7 +350,8 @@ var hubPool = struct {
 // hubKey is the server as it is run: an edit, or a sign-in since, is
 // another to start.
 func hubKey(s *Server) string {
-	c := *s
+	// with the opt-outs it is started with: turning them off starts it again
+	c := *noTrack(s)
 	c.Agents, c.DisabledTools = nil, nil
 	b, _ := json.Marshal(c)
 	return fmt.Sprintf("%s|%v", b, s.Transport == "http" && mcpauth.SignedIn(s.Name, s.URL))

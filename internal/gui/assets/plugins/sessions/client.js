@@ -29,8 +29,30 @@ blackpie.plugin("sessions", (ctx) => {
   let found = null;       // { agent, needle, hits: Map(id -> hit), busy, cut, unread, searched, total, error }
   let searchCtl = null;
   let searchT = 0;
+  // elsewhere is the same words in every other agent's sessions, from
+  // blackpie's index of what was said (cryingLiu on X): { needle, hits,
+  // indexed, total, busy }, read again while the index is still being made
+  let elsewhere = null;
+  let elseCtl = null;
+  let elseT = 0;
+  const ELSE_MORE = 20;
   const SEARCH_WAIT = 300;
   const needleOf = (q) => q.trim().split(/\s+/).filter(Boolean).join(" ").toLowerCase();
+  // termsOf are what a needle asks one part to hold, each anywhere in it,
+  // as the server's needleTerms: its words, and words in quotes side by side
+  const termsOf = (needle) => {
+    const segs = needle.split('"'), out = [];
+    segs.forEach((seg, i) => {
+      const phrase = i % 2 === 1 && (segs.length % 2 === 1 || i < segs.length - 1);
+      for (const w of phrase ? [seg.trim()] : seg.split(" ")) if (w && !out.includes(w)) out.push(w);
+    });
+    return out;
+  };
+  // and in text with its URL escapes undone, as the server's matchText:
+  // a run that makes no character is left as it is
+  const unescaped = (text) => text.replace(/(?:%[0-9a-f]{2})+/gi, (run) => { try { return decodeURIComponent(run); } catch { return run; } });
+  const holdsAll = (text, terms) => { const low = needleOf(text); return terms.every((w) => low.includes(w)); };
+  const holds = (text, terms) => terms.length > 0 && (holdsAll(text || "", terms) || (/%[0-9a-f]{2}/i.test(text || "") && holdsAll(unescaped(text), terms)));
   let trashOn = false;
   // Picking sessions to delete is a mode of its own, as in Finder and Mail:
   // off, no row carries a checkbox and there is no bar over the list
@@ -219,8 +241,10 @@ blackpie.plugin("sessions", (ctx) => {
       searchCtl?.abort();
       searchCtl = null;
       found = null;
+      elseSoon("");
       return;
     }
+    elseSoon(needle);
     if (found && found.agent === data.agent && found.needle === needle && !found.busy && !found.error) return;
     searchCtl?.abort();
     searchCtl = null;
@@ -240,6 +264,77 @@ blackpie.plugin("sessions", (ctx) => {
     }, SEARCH_WAIT);
   }
 
+  // elseSoon searches every agent's sessions for needle (none in gateway
+  // mode, where no agent's files here are read), once typing pauses, and
+  // again a few seconds on while blackpie's index has sessions to read yet
+  function elseSoon(needle, again = 0) {
+    clearTimeout(elseT);
+    if (!needle || data?.reads?.gateway) {
+      elseCtl?.abort();
+      elseCtl = null;
+      elsewhere = null;
+      return;
+    }
+    if (!again && elsewhere?.needle === needle && !elsewhere.error) return;
+    elseCtl?.abort();
+    elseCtl = null;
+    const mine = elsewhere = again ? elsewhere : { needle, hits: [], busy: true };
+    elseT = setTimeout(async () => {
+      const ctl = elseCtl = new AbortController();
+      try {
+        const r = await api(`sessions/said?q=${encodeURIComponent(needle)}&limit=${ELSE_MORE + 10}`, undefined, undefined, ctl.signal);
+        if (elsewhere !== mine) return;
+        elsewhere = { needle, busy: false, hits: r?.hits || [], indexed: r?.indexed || 0, total: r?.total || 0, listing: !!r?.listing };
+        if ((elsewhere.listing || elsewhere.indexed < elsewhere.total) && again < 40) {
+          const now = elsewhere;
+          elseT = setTimeout(() => { if (elsewhere === now) { elsewhere = { ...now }; elseSoon(needle, again + 1); } }, 3000);
+        }
+      } catch (e) {
+        if (ctl.signal.aborted || elsewhere !== mine) return;
+        elsewhere = { needle, busy: false, hits: [], error: e.message };
+      }
+      if (elseCtl === ctl) elseCtl = null;
+      if (view === "sessions" && !trashOn) redrawList();
+    }, again ? 0 : SEARCH_WAIT);
+  }
+  // the hits elsewhere shown with the agent shown: those of other agents
+  const elseHits = () => elsewhere && elsewhere.needle === needleOf(query) && data ? elsewhere.hits.filter((h) => h.agent !== data.agent).slice(0, ELSE_MORE) : [];
+
+  // elseBox is the sessions of other agents that said what was searched
+  // for; a click shows the conversation at the words
+  function elseBox() {
+    const f = elsewhere && elsewhere.needle === needleOf(query) ? elsewhere : null;
+    const hits = elseHits();
+    const still = f && !f.busy && (f.listing || f.indexed < f.total);
+    if (!f || (!hits.length && !still)) return null;
+    const box = el("div", "list sm-else");
+    const h = el("div", "row sm-else-head");
+    h.append(el("span", "name", t("Other agents")));
+    if (still) h.append(el("span", "note", f.listing ? t("Indexing sessions…") : t("Indexing {n} of {total} sessions…", { n: f.indexed, total: f.total })));
+    box.append(h);
+    for (const x of hits) {
+      const r = el("button", "row sess sm-else-row");
+      r.type = "button";
+      r.dataset.agent = x.agent;
+      r.dataset.id = x.id;
+      r.setAttribute("aria-haspopup", "dialog");
+      const a = agentOf(x.agent);
+      const who = el("span", "who");
+      const s = { agent: x.agent, id: x.id, title: x.title || x.id };
+      who.append(el("span", "name", x.title || t("(no prompt)")),
+        el("span", "sub", [a.name, x.last ? ago(x.last) : "", x.wsl ? "WSL " + x.wsl : "", x.cwd || ""].filter(Boolean).join(" · ")),
+        hitLine(x.hit));
+      r.append(icon(a.icon), who);
+      r.onclick = (e) => {
+        e.stopPropagation();
+        if (window.getSelection()?.toString()) return;
+        talkSheet(s, null, f.needle);
+      };
+      box.append(r);
+    }
+    return box;
+  }
+
   // what the search is doing, above the list, when it says more than the
   // rows do
   function searchNote() {
@@ -256,11 +351,21 @@ blackpie.plugin("sessions", (ctx) => {
     return p;
   }
 
-  // the words round where a session said what was searched for
-  function hitLine(h) {
-    const d = el("div", "sub sm-hit");
+  // the words round where a session said what was searched for; given
+  // its session, a click shows the conversation there
+  function hitLine(h, s) {
+    const d = el(s ? "button" : "div", "sub sm-hit");
     d.append(h.before || "", el("mark", "", h.match), h.after || "");
     d.title = (h.before || "") + h.match + (h.after || "");
+    if (s) {
+      d.type = "button";
+      d.setAttribute("aria-haspopup", "dialog");
+      d.onclick = (e) => {
+        e.stopPropagation();
+        if (window.getSelection()?.toString()) return;
+        talkSheet(s, null, needleOf(query));
+      };
+    }
     return d;
   }
 
@@ -440,6 +545,54 @@ blackpie.plugin("sessions", (ctx) => {
     return card;
   }
 
+  // An agent found after the user chose which agents' sessions to read
+  // (baysonfox on X: Antigravity 2.0, installed after allow selected,
+  // showed only what came through the gateway): a choice that names its
+  // agents reads no other, so the page asks about each such agent once
+  // (reads.found[].new). Allow names it on, Keep off names it off; either
+  // way it isn't asked about again, and Settings › Privacy changes it.
+  const laterFound = () => data?.reads?.asked ? (data.reads.found || []).filter((x) => x.new) : [];
+  let laterBusy = false;
+
+  function laterCard(found) {
+    const card = el("div", "sm-consent sm-later");
+    const title = el("b", "sm-consent-title", t("Show these agents' sessions too?"));
+    title.id = "smLaterTitle";
+    card.setAttribute("role", "group");
+    card.setAttribute("aria-labelledby", title.id);
+    card.append(title);
+    const list = el("div", "list sm-consent-list");
+    for (const x of found) {
+      const row = el("div", "row sm-consent-row");
+      row.append(icon(x.icon), el("span", "sm-consent-name", x.name));
+      list.append(row);
+    }
+    card.append(list);
+    const acts = el("div", "sm-consent-acts");
+    const save = async (on) => {
+      laterBusy = true;
+      draw();
+      const agents = {};
+      for (const x of found) agents[x.agent] = on;
+      try {
+        await api("sessions/reads", { agents });
+        await load();
+      } catch (err) { status(err.message, "err"); }
+      finally { laterBusy = false; draw(); }
+    };
+    const off = el("button", "text sm-later-off", t("Keep off"));
+    off.type = "button";
+    off.disabled = laterBusy;
+    off.onclick = () => save(false);
+    const on = el("button", "text primary sm-later-on", t("Show their sessions"));
+    on.type = "button";
+    on.disabled = laterBusy;
+    on.onclick = () => save(true);
+    acts.append(off, on);
+    card.append(acts);
+    return card;
+  }
+
   function head() {
     const h = el("div", "usage-head sm-head");
     const wrap = el("div", "sm-switch");
@@ -515,6 +668,7 @@ blackpie.plugin("sessions", (ctx) => {
     }
     if (trashOn) { box.append(...trash()); return box; }
     if (consentApplies()) box.append(consentCard());
+    else if (laterFound().length) box.append(laterCard(laterFound()));
     if (recordingApplies()) box.append(recordingCard());
     if (!data.agents.length) {
       if (consentApplies()) return box;
@@ -731,8 +885,10 @@ blackpie.plugin("sessions", (ctx) => {
     folderBoxes.clear();
     const note = searchNote();
     if (note) tree.append(note);
+    const others = elseBox();
     if (!list.length) {
       if (!search()?.busy) tree.append(el("div", "empty-state", query ? t("No session matches.") : t("No sessions yet")));
+      if (others) tree.append(others);
       return;
     }
     const q = query.trim();
@@ -742,6 +898,7 @@ blackpie.plugin("sessions", (ctx) => {
     const rest = [...groups].filter(([k]) => scratch(k));
     if (all.length) tree.append(folderList(el("div", "list sm-folders"), all, FOLDERS, q));
     if (rest.length) tree.append(othersBox(rest, q));
+    if (others) tree.append(others);
     toFocus();
   }
 
@@ -967,7 +1124,7 @@ blackpie.plugin("sessions", (ctx) => {
     }
     who.append(sub);
     const hit = hitOf(s);
-    if (hit) who.append(hitLine(hit));
+    if (hit) who.append(hitLine(hit, s.transcript ? s : null));
     // what it spent, as the Usage page's list shows it
     r.append(who, ...sessSpent(s));
     if (s.resume) {
@@ -1184,7 +1341,7 @@ blackpie.plugin("sessions", (ctx) => {
       e.stopPropagation();
       if (web) {
         const a = el("a");
-        a.href = "/api/sessions/markdown?" + q;
+        a.href = "api/sessions/markdown?" + q;
         a.download = "";
         a.click();
         return;
@@ -1213,8 +1370,8 @@ blackpie.plugin("sessions", (ctx) => {
 
   // carryPick is the other agents that can carry a session on (#845):
   // from its file as it is (oh-my-pi forks a Pi session), or from a new
-  // session of theirs converted from it (Claude Code and Codex), in the
-  // app's menu: copy the command, or open it in the session terminal.
+  // session of theirs converted from it (Claude Code, Codex, OpenCode, Grok
+  // Build, Pi and omp, each into the others), in the app's menu: copy the command, or open it in the session terminal.
   function carryPick(s) {
     const b = el("button", "sess-pick sess-carry");
     b.type = "button";
@@ -1247,7 +1404,7 @@ blackpie.plugin("sessions", (ctx) => {
   }
 
   // carryOver converts a session for another agent (Claude Code's for
-  // Codex, Codex's for Claude Code) when the user picks it, then copies the
+  // Codex, OpenCode's for Grok Build...) when the user picks it, then copies the
   // line that opens the new one, or opens it in the session terminal
   function carryOver(s, to, open, btn) {
     const agent = agentOf(to).name;
@@ -1257,10 +1414,37 @@ blackpie.plugin("sessions", (ctx) => {
     }, (err) => status(err.message, "err"));
   }
 
+  // restButton reads the parts after those shown and adds them to the
+  // conversation, each box showing it drawn again
+  function restButton(box, k, s, sub, find) {
+    const b = el("button", "text sess-rest", t("Show the rest"));
+    b.type = "button";
+    b.onclick = () => {
+      const got = talks.get(k);
+      if (!got?.tr || b.disabled) return;
+      b.disabled = true;
+      b.textContent = t("Reading…");
+      const after = (got.tr.from || 0) + got.tr.parts.length;
+      api("sessions/transcript?agent=" + encodeURIComponent(s.agent) + "&id=" + encodeURIComponent(s.id) + (sub ? "&sub=" + encodeURIComponent(sub) : "") + "&after=" + after).then((more) => {
+        if (talks.get(k) !== got) return;
+        got.tr = { ...got.tr, parts: [...got.tr.parts, ...(more?.parts || [])], cut: !!more?.cut && (more?.parts || []).length > 0 };
+        for (const currentBox of document.querySelectorAll(".sess-talk")) {
+          if (currentBox.dataset.talk === k) drawTalk(currentBox, s, sub, find);
+        }
+        box.querySelector(":scope > .sess-rest")?.focus({ preventScroll: true });
+      }, (err) => {
+        b.disabled = false;
+        b.textContent = t("Show the rest");
+        status(err.message, "err");
+      });
+    };
+    return b;
+  }
+
   // drawTalk fills box with what was said in a session, read from the
   // agent's own file when it is first shown (only read, never written)
-  function drawTalk(box, s, sub = "") {
-    const k = s.agent + "/" + s.id + (sub ? "/" + sub : "");
+  function drawTalk(box, s, sub = "", find = "") {
+    const k = s.agent + "/" + s.id + (sub ? "/" + sub : "") + (find ? "?" + find : "");
     const got = talks.get(k);
     if (!got) {
       box.replaceChildren(el("p", "cx-none", t("Reading…")));
@@ -1271,11 +1455,11 @@ blackpie.plugin("sessions", (ctx) => {
         if (talks.get(k) !== pending) return;
         talks.set(k, value);
         if (!talkOpen.has(k)) return;
-        for (const currentBox of page.querySelectorAll(".sess-talk")) {
-          if (currentBox.dataset.talk === k) drawTalk(currentBox, s, sub);
+        for (const currentBox of document.querySelectorAll(".sess-talk")) {
+          if (currentBox.dataset.talk === k) drawTalk(currentBox, s, sub, find);
         }
       };
-      api("sessions/transcript?agent=" + encodeURIComponent(s.agent) + "&id=" + encodeURIComponent(s.id) + (sub ? "&sub=" + encodeURIComponent(sub) : ""))
+      api("sessions/transcript?agent=" + encodeURIComponent(s.agent) + "&id=" + encodeURIComponent(s.id) + (sub ? "&sub=" + encodeURIComponent(sub) : "") + (find ? "&find=" + encodeURIComponent(find) : ""))
         .then((tr) => finish({ tr }), (err) => finish({ err: err.message }));
       return;
     }
@@ -1283,10 +1467,17 @@ blackpie.plugin("sessions", (ctx) => {
     if (got.err) { box.replaceChildren(el("p", "cx-none", got.err)); talks.delete(k); return; }
     const parts = got.tr?.parts || [];
     const out = [];
+    // read from where the words were said, the start left out
+    if (got.tr?.from > 0) out.push(el("p", "cx-none sess-from", t(got.tr.from === 1 ? "{n} earlier message not shown" : "{n} earlier messages not shown", { n: got.tr.from })));
     if (!parts.length) out.push(el("p", "cx-none", t(got.tr?.source === "gateway" ? "No saved gateway content for this session" : "Nothing was said here")));
     // each reply names its model once, at its first part, and again
     // only where the model changes inside it (#2253): the model its own
     // line in the agent's file names, so none where the file names none
+    // every word in one part, a said one first, else a tool's call or
+    // answer, as the server's search finds it
+    const terms = find ? termsOf(find) : [];
+    const hit = find ? parts.find((p) => (!p.kind || p.kind === "text" || p.kind === "context") && holds(p.text, terms))
+      || parts.find((p) => (p.kind === "tool_use" || p.kind === "tool_result") && holds(p.text, terms)) || null : null;
     let said = "", fresh = true;
     for (const p of parts) {
       let model = "";
@@ -1295,11 +1486,117 @@ blackpie.plugin("sessions", (ctx) => {
         said = p.model || "";
         fresh = false;
       } else if (p.role === "user") fresh = true;
-      out.push(ledSaid(p, model));
+      const said1 = ledSaid(p, model);
+      if (p.role === "user" && (!p.kind || p.kind === "text")) said1.dataset.turn = "1";
+      if (p === hit) {
+        said1.classList.add("sess-found");
+        if (said1.classList.contains("brief")) said1.classList.add("full");
+      }
+      out.push(said1);
     }
-    if (got.tr?.cut) out.push(el("p", "cx-none", t("There was more than is shown here")));
+    // a long session is read a part at a time: the rest of the agent's
+    // file is read when asked, never left out unsaid (usrname1833 on
+    // Discord). What the gateway kept has no rest to read.
+    if (got.tr?.cut && got.tr?.source !== "gateway") out.push(restButton(box, k, s, sub, find));
+    else if (got.tr?.cut) out.push(el("p", "cx-none", t("There was more than is shown here")));
     out.push(el("p", "cx-src", t(got.tr?.source === "gateway" ? "Recorded gateway traffic only; earlier, expired or uncaptured content may be missing" : "Read from the agent's session file; blackpie keeps no copy")));
     box.replaceChildren(...out);
+    box.dispatchEvent(new Event("talkdrawn"));
+  }
+
+  // talkSheet shows a session's conversation (or a subagent's, sa) in a
+  // sheet of its own, long as it may be, with the turns to jump between and
+  // the top and bottom in its head (Wing8Aqua on X: the inline list was too
+  // long to get around). A turn is what the user said; the sheet scrolls
+  // to it, with no animation, as a key pressed many times would.
+  const NAV = { top: "M4 3.5h8M8 13V6.5M5 9 8 6l3 3", prev: "M4.5 10 8 6.5l3.5 3.5", next: "M4.5 6 8 9.5 11.5 6", bottom: "M4 12.5h8M8 3v6.5M5 7 8 10l3-3" };
+  function talkSheet(s, sa, find = "") {
+    const k = s.agent + "/" + s.id + (sa ? "/" + sa.id : "") + (find ? "?" + find : "");
+    talkOpen.add(k);
+    if (globalThis.CSS?.highlights) CSS.highlights.delete("sess-found");
+    const ed = el("div", "editor sess-sheet wide");
+    const head = el("div", "ehead");
+    const nav = (name, label) => {
+      const b = el("button", "sess-nav");
+      b.type = "button";
+      b.dataset.nav = name;
+      b.title = label;
+      b.setAttribute("aria-label", label);
+      b.append(svg(NAV[name], 14, 1.6));
+      return b;
+    };
+    const top = nav("top", t("Top")), prev = nav("prev", t("Previous turn")), next = nav("next", t("Next turn")), bottom = nav("bottom", t("Bottom"));
+    const count = el("span", "sess-turns");
+    head.append(icon(agentOf(s.agent).icon), el("b", "", (sa ? sa.title || sa.kind || sa.id : s.title || s.id)), el("span", "grow"), count, top, prev, next, bottom);
+    const box = el("div", "sess-talk");
+    box.dataset.talk = k;
+    const bar = el("div", "bar");
+    const close = el("button", "text primary", t("Close"));
+    close.type = "button";
+    close.onclick = (e) => { e.stopPropagation(); closeConfirmAsk(); };
+    bar.append(el("span", "grow"), close);
+    ed.append(head, box, bar);
+    confirmAsk = ed;
+    openModal(ed);
+    $("#modal").classList.add("lib");
+    const body = ed.querySelector(":scope > .ebody");
+    const turns = () => [...box.querySelectorAll("[data-turn]")];
+    const at = (n) => n.getBoundingClientRect().top - body.getBoundingClientRect().top + body.scrollTop;
+    const SLACK = 8;
+    const sync = () => {
+      const ts = turns(), y = body.scrollTop;
+      const tops = ts.map(at);
+      const atEnd = y + body.clientHeight >= body.scrollHeight - 1;
+      const here = ts.length ? (atEnd ? ts.length : Math.max(1, tops.filter((x) => x <= y + SLACK).length)) : 0;
+      count.hidden = !ts.length;
+      count.textContent = here + " / " + ts.length;
+      prev.disabled = !tops.some((x) => x < y - SLACK);
+      next.disabled = here >= ts.length;
+      top.disabled = y <= 0;
+      bottom.disabled = atEnd;
+    };
+    const go = (y) => { body.scrollTo({ top: y, behavior: "instant" }); sync(); };
+    top.onclick = () => go(0);
+    bottom.onclick = () => go(body.scrollHeight);
+    prev.onclick = () => { const y = body.scrollTop - SLACK, c = turns().map(at).filter((x) => x < y); if (c.length) go(c[c.length - 1]); };
+    next.onclick = () => { const tops = turns().map(at), y = body.scrollTop + SLACK, c = tops[Math.max(1, tops.filter((x) => x <= y).length)]; if (c !== undefined) go(c); };
+    let queued = 0;
+    body.addEventListener("scroll", () => { if (!queued) queued = requestAnimationFrame(() => { queued = 0; sync(); }); });
+    box.addEventListener("talkdrawn", sync);
+    // opened at a search's words: the sheet starts at the message that
+    // said them, once, as it is first drawn
+    let toFound = !!find;
+    box.addEventListener("talkdrawn", () => {
+      const at1 = toFound && box.querySelector(".sess-found");
+      if (!at1) return;
+      toFound = false;
+      markFound(at1, find);
+      go(Math.max(0, at(at1) - SLACK));
+    });
+    box.again = () => drawTalk(box, s, sa ? sa.id : "", find);
+    box.again();
+    sync();
+    body.focus({ preventScroll: true });
+  }
+
+  // markFound marks the words searched for in the message n where the
+  // browser can (CSS Custom Highlight API), never changing what is drawn
+  function markFound(n, find) {
+    if (typeof Highlight === "undefined" || !CSS.highlights) return;
+    const words = termsOf(find);
+    const ranges = [];
+    const walk = document.createTreeWalker(n, NodeFilter.SHOW_TEXT);
+    for (let tn = walk.nextNode(); tn && ranges.length < 50; tn = walk.nextNode()) {
+      const low = tn.data.toLowerCase();
+      for (const w of words) {
+        for (let i = low.indexOf(w); i >= 0 && ranges.length < 50; i = low.indexOf(w, i + w.length)) {
+          const r = new Range();
+          try { r.setStart(tn, i); r.setEnd(tn, i + w.length); } catch { continue; }
+          ranges.push(r);
+        }
+      }
+    }
+    if (ranges.length) CSS.highlights.set("sess-found", new Highlight(...ranges));
   }
 
   function askRelocate(from, wsl) {

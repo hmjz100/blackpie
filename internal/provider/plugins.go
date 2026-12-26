@@ -60,14 +60,11 @@ const FallbackHeader = "X-Blackpie-Fallback"
 // a plugin's first fetch waits for besides its vendor. A failure is left
 // for the fetch to meet and say.
 func (p Provider) warmPlugin(ctx context.Context) {
-	if !p.IsPlugin() {
+	pp, ok := p.pluginProvider()
+	if !ok {
 		return
 	}
-	id := p.Account.plugin.ID
-	if cur, ok := PluginOf(p.ID); ok {
-		id = cur.ID
-	}
-	_, _ = plugin.LoaderOptions(p.Via(ctx), id, p.Account.pluginKey)
+	_, _ = plugin.LoaderOptions(p.Via(ctx), pp.ID, p.Account.pluginKey)
 }
 
 // PluginID is the id blackpie gives the provider OpenCode calls id: the same,
@@ -122,6 +119,27 @@ func PluginForTest(id, pluginID string) Provider {
 	return Provider{ID: id, Account: &Account{Agent: "plugin", User: id, plugin: &pp}}
 }
 
+// PluginAccountForTest is PluginForTest for the plugin's account key
+// (provider or provider#slot), as a candidate of one account is.
+func PluginAccountForTest(id, pluginID, key string) Provider {
+	p := PluginForTest(id, pluginID)
+	p.Account.pluginKey = key
+	return p
+}
+
+// PluginAccountKey is the account's key in the plugin host's sign-ins
+// (provider or provider#slot); "" for one no plugin gives.
+func (p Provider) PluginAccountKey() string {
+	if !p.IsPlugin() {
+		return ""
+	}
+	return p.Account.pluginKey
+}
+
+func toldList(a plugin.Account) []string {
+	return a.Models
+}
+
 // PluginProvider is the id OpenCode knows the plugin's provider p is by
 // (grok, kiro), whatever blackpie names it; "" for one no plugin gives.
 func (p Provider) PluginProvider() string {
@@ -136,13 +154,26 @@ func (p Provider) PluginProvider() string {
 // other routes, the images API among them, its fetch sends under the same
 // base: SenseNova's plugin at token.sensenova.cn/v1. A plugin of a vendor
 // with an API of its own (Cursor's, Kiro's) speaks another package.
-func (p Provider) PluginOpenAICompatible(model string) bool {
+// pluginProvider returns the live plugin.Provider backing p, preferring the
+// plugin's own ID before p.ID so an ACP-wrapped built-in (p.ID="antigravity",
+// plugin.ID="agy-cli") always resolves agy-cli rather than antigravity-plugin.
+func (p Provider) pluginProvider() (plugin.Provider, bool) {
 	if !p.IsPlugin() {
-		return false
+		return plugin.Provider{}, false
 	}
-	pp := *p.Account.plugin
-	if cur, ok := PluginOf(p.ID); ok {
-		pp = cur
+	if cur, ok := PluginOf(PluginID(p.Account.plugin.ID)); ok {
+		return cur, true
+	}
+	if cur, ok := PluginOf(p.ID); ok && cur.ID == p.Account.plugin.ID {
+		return cur, true
+	}
+	return *p.Account.plugin, true
+}
+
+func (p Provider) PluginOpenAICompatible(model string) bool {
+	pp, ok := p.pluginProvider()
+	if !ok {
+		return false
 	}
 	m, ok := pluginModel(pp, model)
 	return ok && firstOf(m.NPM, pp.NPM) == "@ai-sdk/openai-compatible"
@@ -258,10 +289,7 @@ func pluginOwnModel(pp plugin.Provider, id string) (plugin.Model, bool) {
 // model at (m.serviceTiers, #2514): none for a provider not a plugin's, or
 // a model it doesn't list.
 func PluginTiers(p Provider, model string) []string {
-	if !p.IsPlugin() {
-		return nil
-	}
-	pp, ok := PluginOf(p.ID)
+	pp, ok := p.pluginProvider()
 	if !ok {
 		return nil
 	}
@@ -404,12 +432,9 @@ func PluginListError(pp plugin.Provider, key string) string {
 // ListError is why a plugin's account lists only the plugin's defaults,
 // "" for any other provider.
 func (p Provider) ListError() string {
-	if !p.IsPlugin() {
+	pp, ok := p.pluginProvider()
+	if !ok {
 		return ""
-	}
-	pp := *p.Account.plugin
-	if cur, ok := PluginOf(p.ID); ok {
-		pp = cur
 	}
 	return PluginListError(pp, p.Account.pluginKey)
 }
@@ -550,11 +575,11 @@ func pluginProviderServing(pp plugin.Provider, l pluginLogin, keys []string) Pro
 
 // pluginAPIs is the one API a plugin provider's model is spoken to on.
 func (p Provider) pluginAPIs(model string) []Protocol {
-	pp := p.Account.plugin
-	if cur, ok := PluginOf(p.ID); ok {
-		pp = &cur
+	pp, ok := p.pluginProvider()
+	if !ok {
+		return nil
 	}
-	if m, ok := pluginModel(*pp, model); ok {
+	if m, ok := pluginModel(pp, model); ok {
 		return []Protocol{pluginProtocol(pp.ID, m)}
 	}
 	return nil
@@ -566,11 +591,7 @@ func (p Provider) pluginAPIs(model string) []Protocol {
 // the plugin; any other's its API's. "" when it has none.
 func (p Provider) Origin(ctx context.Context) string {
 	base := ""
-	if p.IsPlugin() {
-		pp := *p.Account.plugin
-		if cur, ok := PluginOf(p.ID); ok {
-			pp = cur
-		}
+	if pp, ok := p.pluginProvider(); ok {
 		base = pp.API
 		// the loader may renew the sign-in: through the account's proxy,
 		// as its requests go (#2777)
@@ -631,7 +652,11 @@ func pluginFetch(pp plugin.Provider, account string, req *http.Request) (*http.R
 		}
 	}
 	if !ok {
-		m = plugin.Model{ID: model, NPM: pp.NPM}
+		npm := pp.NPM
+		if npm == "" && len(pp.Models) > 0 {
+			npm = pp.Models[0].NPM
+		}
+		m = plugin.Model{ID: model, NPM: npm}
 	}
 	api := modelAPIID(m)
 	if api != model && !codeAssist {
@@ -722,14 +747,40 @@ func pluginRequestBase(pp plugin.Provider, m plugin.Model, loader string) string
 // clears the mark.
 const SignInHeader = "X-Blackpie-Sign-In"
 
+// ShapeRefusedHeader, "1" on an error, is how a plugin says it turned the
+// request away over something it alone can't send on (agy-tui's link to
+// an image, an audio part, a tool that isn't a function, a message longer
+// than agy types in one), not over a request no vendor would take: a
+// routing group then asks its next member, as for a vendor's own word
+// that it can't read the request's shape (the gateway's shapeRefused),
+// and the plugin doesn't rest (mayne_wong on X: a group ended at agy-tui's
+// 400 while agy-cli, next in it, took the same request). Only a plugin is
+// taken at its word; like every X-Blackpie- header it never reaches the
+// agent.
+const ShapeRefusedHeader = "X-Blackpie-Shape-Refused"
+
 // ModelUnserved are how a vendor says the model isn't one it serves this
 // key, or this way — words another provider, or key, may not answer with
 // (the gateway's unservedWords, read decoded: catalog.Words): ModelScope's
 // 400 for a model id none of its instances serves, "Model id : … , has no
 // provider supported" (#2887), and Azure OpenAI's DeploymentNotFound, whose
 // message "The API deployment for this resource does not exist" a relay
-// passes on as a 400 (its 404 fails over by its status already).
-var ModelUnserved = lazyre.New(`(?i)model.{0,80}(not (supported|accessible|available|found|enabled|allowed)|unsupported|does ?n[o']t exist|unknown|invalid)|(no such|unknown|invalid|unsupported) model|model_not_found|has no provider supported|deployment[ _]?not[ _]?found|deployment.{0,60}does ?n[o']t exist|模型.{0,12}(不存在|不支持|无权|未开通)`)
+// passes on as a 400 (its 404 fails over by its status already). And
+// Anthropic's 404 for a model the account may not call: through Claude
+// Code "There's an issue with the selected model (claude-mythos-5-2). It
+// may not exist or you may not have access to it.", from the API
+// {"type":"not_found_error","message":"model: claude-mythos-5-2"} — that
+// model rests on that account, not the account for all its models
+// (ZacharyZhang on X). And a relay's 400 for a model the channel it
+// landed on doesn't know while its other channels serve it, code
+// invalid_model, words 「上游不认识这个模型」: an underscore isn't "invalid
+// model", and 不认识 wasn't among the Chinese words, so a group ended at
+// that member. And the agy plugin's bridge, refusing a model one signed-in
+// agy account lacks while another lists it, "agy bridge: model X is
+// unavailable to this agy account" (#9129): that account's model, not the
+// account or the request, so the next account is asked and only the model
+// rests there.
+var ModelUnserved = lazyre.New(`(?i)model.{0,80}(not (supported|accessible|available|found|enabled|allowed)|unsupported|does ?n[o']t exist|may not exist or you may not have access|unknown|invalid)|agy bridge: model [a-z0-9._:/-]+ is unavailable to this agy account|not_found_error.{0,40}"model: |(no such|unknown|invalid|unsupported) model|model_not_found|invalid_model|has no provider supported|deployment[ _]?not[ _]?found|deployment.{0,60}does ?n[o']t exist|模型.{0,12}(不存在|不支持|无权|未开通|不认识|无法识别)|(不认识|无法识别).{0,12}模型`)
 
 // signInWords are words of a refusal about the sign-in itself, which a
 // model named beside them doesn't make the model's: "model gpt-x: invalid

@@ -8,12 +8,12 @@ Settings → General → **Data directory** offers exactly two locations: **Orig
 | --- | --- | --- |
 | Blackpie configuration, accounts, providers, plugins and application-owned files | `$XDG_CONFIG_HOME/blackpie`, otherwise `~/.config/blackpie` | `data/` beside the resolved executable |
 | Ordinary regenerable caches | `$XDG_CACHE_HOME/blackpie`, otherwise `~/.cache/blackpie` | `data/cache/` |
-| OS cache used for marketplace lists and update staging | `os.UserCacheDir()/blackpie` | `data/cache/` when the two original cache paths coincide; otherwise `data/system-cache/` |
-| Windows WebView2 profile | WebView2's default `%AppData%/<executable name>` | `data/webview2/` |
+| OS cache used for marketplace lists and update staging | `os.UserCacheDir()/blackpie` (`%LOCALAPPDATA%/blackpie/cache` on Windows) | `data/cache/` when the two original cache paths coincide; otherwise `data/system-cache/` |
+| Windows WebView2 profile | `%LOCALAPPDATA%/blackpie/webview2` | `data/webview2/` |
 
 On macOS, “beside the app” means beside the application bundle. An AppImage uses the actual AppImage location. Executable links are resolved. Non-Windows system WebView storage remains in its system location and is not migrated. The marketplace and update caches can be regenerated; older portable versions may have kept these in `data/cache`, and those old cache entries remain ordinary cache entries rather than being reclassified.
 
-External agents' homes/configuration, system keychain entries, custom archive locations, autostart registrations and other applications' data are not relocated. Paths inside application-owned configuration are copied as data; selecting a directory does not rewrite external paths.
+External agents' homes/configuration, system keychain entries, custom archive locations, autostart registrations and other applications' data are not relocated. Paths inside application-owned configuration are copied as data; after restart, startup/Library sync automatically relinks blackpie-managed agent and project skill symlinks that still point into the previous `library/skills` location to the new one.
 
 ## Move and restart
 
@@ -37,6 +37,21 @@ Deletion is bound to the two fixed directory mappings, the executable, source-ro
 Windows browser cache, crash/metrics files and lock files are omitted from the copy because WebView2 regenerates them. They are included in the source cleanup manifest and can be removed only after the browser has stopped. Cookies, Local Storage, IndexedDB, preferences and other persistent profile storage are copied and verified. Old destination backups are retained, including their unique contents; the implementation does not automatically prune those backups. A backup can therefore contain an intentionally protected older copy even after ordinary source cleanup succeeds.
 
 An unreadable/malformed transaction or mode pointer is an error, not permission to guess a root or start a new migration. A source or destination layout that fails validation must be corrected before retry. A cleanup retry cannot delete a newly changed file just because it occupies a former source name.
+
+## Data upgraded by a newer blackpie
+
+blackpie 0.2.0 upgrades the data folder in place, to a format 0.1.x can't read. It then leaves `blackpie-upgraded.json` in that folder (`~/.config/blackpie`, `$XDG_CONFIG_HOME/blackpie` or the portable `data/`). No 0.1.x writes this file.
+
+From 0.1.18 on, a 0.1.x that would open such a folder says so and exits with status 1. It reads and writes nothing there, takes no lease and settles no unfinished move. This covers every command except the ones that need no data (`version`, `licenses` and help). The window and tray entries show the message in a dialog. A data directory move onto an upgraded folder is refused too, since it would put the newer version's data aside.
+
+| Field | Use |
+| --- | --- |
+| `version` | Optional. The version that upgraded the folder, shown in the message. |
+| `rollback` | Optional. The command that goes back to 0.1.x, shown in the message and never run. |
+
+The file being there is what counts. An empty, damaged or unreadable one stops 0.1.x as well, and unknown fields are ignored. A field is shown only when it is one printable line of at most 200 bytes without `"`, `\`, `<`, `>` or `&`. Going back must restore the 0.1.x files first and remove `blackpie-upgraded.json` last.
+
+Versions before 0.1.18 don't know the file. The newer version must stop them, and their autostart and service entries, before it upgrades.
 
 ## Implementation and validation
 

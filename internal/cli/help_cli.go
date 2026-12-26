@@ -63,6 +63,12 @@ func helpFor(args []string) string {
 	case "log", "logs":
 		return logUsage
 	case "sessions":
+		if len(args) > 1 && args[1] == "search" {
+			return sessionsSearchUsage
+		}
+		if len(args) > 1 && args[1] == "show" {
+			return sessionsShowUsage
+		}
 		return sessionsUsage
 	case "search":
 		return searchUsage
@@ -76,6 +82,8 @@ func helpFor(args []string) string {
 		return s3Usage
 	case "github":
 		return githubUsage
+	case "azure":
+		return azureUsage
 	case "claude-code":
 		return claudeCodeUsage
 	case "list":
@@ -132,6 +140,9 @@ func agentHelp(a *agent.Agent) string {
 	if a.ID == "agy" {
 		fmt.Fprintf(&b, "  blackpie %s run [args…]      start agy, on blackpie while its model is blackpie's (what your shell's agy runs)\n", id)
 		fmt.Fprintf(&b, "  blackpie %s env              the variables and model it is started with\n", id)
+	}
+	if a.ID == "claude-desktop" {
+		fmt.Fprintf(&b, "  blackpie %s launcher [add|remove]   Claude Blackpie.app (macOS): Desktop on blackpie in a folder of its own, your own Claude Desktop left signed in\n", id)
 	}
 	var keys []string
 	for _, f := range a.Fields {

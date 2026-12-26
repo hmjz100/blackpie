@@ -109,6 +109,7 @@ type signInFlow struct {
 	site     string           // where to sign in, for an agent with more than one (ZCode: "zai" or "bigmodel")
 	plugin   string           // a plugin's sign-in session, finished with the code pasted back
 	claude   *claudeCLISignIn // Claude Code's own sign-in, run by blackpie
+	agy      *agyCLISignIn    // agy CLI's own unified sign-in, run by blackpie
 	// pluginPorts are where a plugin's browser sign-in comes back to on
 	// this machine, for its address pasted (pluginsignin_paste.go)
 	pluginPorts []string
@@ -138,6 +139,11 @@ type signInFlow struct {
 	chosen bool
 	// user is the account signed in to again, "" for a new one
 	user string
+	// legacyToo chains an Antigravity sign-in on Antigravity's own client
+	// with `agy login` for the unified sign-in (AgyLegacySignIn, temporary);
+	// legacyStep is that second step under way, for legacyFor.
+	legacyToo, legacyStep bool
+	legacyFor             string
 }
 
 // SignInOptions are a sign-in's choices beyond its subscription.
@@ -232,8 +238,8 @@ func StartSignIn(agent string) (SignInState, error) {
 	return StartSignInAt(agent, site)
 }
 
-// StartSignInAt is StartSignIn on one of the sites an agent signs in on:
-// ZCode's "zai" (the default) or "bigmodel".
+// StartSignInAt starts a sign-in at the selected site or with Codex's
+// device code (CodexDeviceSite).
 func StartSignInAt(agent, site string) (SignInState, error) {
 	return StartSignInWith(agent, SignInOptions{Site: site})
 }
@@ -265,6 +271,9 @@ func StartSignInWith(agent string, o SignInOptions) (SignInState, error) {
 		return SignInState{}, err
 	}
 	timeout := signInTimeout
+	if agent == "codex" && site == CodexDeviceSite {
+		timeout = codexDeviceWait
+	}
 	if install {
 		timeout += installTimeout
 	}
@@ -343,6 +352,11 @@ func (s *signInFlow) begin() error {
 			return err
 		}
 	case "codex":
+		if s.site == CodexDeviceSite {
+			// a code entered on ChatGPT's device page: nothing comes back
+			// to this computer (codex_device_signin.go)
+			return startCodexDeviceSignIn(s)
+		}
 		// ChatGPT sends the browser back only to this one port. One that
 		// can't be had (Windows reserves it, or another program holds it)
 		// doesn't stop the sign-in: the page the browser ends on has the
@@ -382,8 +396,19 @@ func (s *signInFlow) begin() error {
 			return err
 		}
 	case "gemini", "antigravity":
-		// Google's sign-in, under the app's own OAuth client
+		// Google's sign-in: Antigravity delegates to the local `agy` CLI
+		// for unified sign-in (zero extra client secret in blackpie), falling
+		// back to Antigravity's older OAuth client when agy isn't installed
+		// or running it first when the temporary AgyLegacySignIn choice is on.
 		app, _ := googleAppOf(agent)
+		if agent == "antigravity" {
+			if _, hasAgy := findAgyCLI(); hasAgy {
+				if !AgyLegacySignIn() {
+					return startAgyCLISignIn(s, "")
+				}
+				s.legacyToo = true
+			}
+		}
 		if ln, err = net.Listen("tcp", "127.0.0.1:0"); err != nil {
 			return err
 		}
@@ -492,6 +517,9 @@ func SubmitSignInCallback(id, raw string) error {
 	if s.claude != nil {
 		return s.claudePaste(raw)
 	}
+	if s.agy != nil {
+		return s.agyPaste(raw)
+	}
 	return s.pastedCallback(raw)
 }
 
@@ -528,8 +556,13 @@ func (s *signInFlow) pastedCallback(raw string) error {
 	srv.Handler.ServeHTTP(rep, req)
 
 	s.mu.Lock()
-	claimed := s.claimed
+	claimed, next := s.claimed, s.legacyStep && (rep.code == http.StatusFound || s.agy != nil)
 	s.mu.Unlock()
+	if next {
+		// the first of an Antigravity sign-in's two consents: the second's
+		// page is the sign-in's link now
+		return nil
+	}
 	if !claimed {
 		if st := s.status(); st.State == "failed" {
 			return errors.New(st.Error)
@@ -563,7 +596,10 @@ func (s *signInFlow) ownCallback(u *url.URL, redirect string) bool {
 		return false
 	}
 	q := u.Query()
-	return u.Path == want.Path && q.Get("state") == s.state
+	s.mu.Lock()
+	state := s.state
+	s.mu.Unlock()
+	return u.Path == want.Path && q.Get("state") == state
 }
 
 // pastedReply is what the callback handler answers a pasted address; only
@@ -675,7 +711,10 @@ func (s *signInFlow) callback(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	q := r.URL.Query()
-	if s.status().State != "waiting" {
+	s.mu.Lock()
+	stState, wantState := s.st.State, s.state
+	s.mu.Unlock()
+	if stState != "waiting" {
 		signInPage(w, false, "This sign-in is over", "Start it again from blackpie.")
 		return
 	}
@@ -688,7 +727,7 @@ func (s *signInFlow) callback(w http.ResponseWriter, r *http.Request) {
 		signInPage(w, false, "Sign-in didn't finish", msg)
 		return
 	}
-	if q.Get("state") != s.state || q.Get("code") == "" {
+	if q.Get("state") != wantState || q.Get("code") == "" {
 		// not ours: someone else's page, or a stale tab
 		signInPage(w, false, "This link isn't from blackpie's sign-in", "Start it again from blackpie.")
 		return
@@ -711,7 +750,7 @@ func (s *signInFlow) callback(w http.ResponseWriter, r *http.Request) {
 	l, err := s.exchange(ctx, q.Get("code"))
 	if err == nil {
 		var using bool
-		if err = keepLogin(ctx, func() (err error) { using, err = addLogin(l); return err }); err == nil {
+		if err = keepLogin(ctx, func() (err error) { using, err = addLoginNamed(&l); return err }); err == nil {
 			s.finish(SignInState{State: "done", User: l.User, Plan: l.Plan, Using: using})
 			signInPage(w, true, "You're signed in", fmt.Sprintf("%s is added to blackpie. You can close this tab.", l.User))
 			return
@@ -721,10 +760,16 @@ func (s *signInFlow) callback(w http.ResponseWriter, r *http.Request) {
 	signInPage(w, false, "Sign-in didn't finish", err.Error())
 }
 
-// googleDone finishes a Gemini CLI or Antigravity sign-in: the account is
-// kept beside the others, in use at once.
+// googleDone finishes a Gemini CLI or Antigravity sign-in on the app's own
+// OAuth client: the account is kept beside the others, in use at once.
+// When the temporary legacy choice is on and `agy` CLI is installed, an
+// Antigravity sign-in chains `agy login` right after it for the unified
+// sign-in too.
 func (s *signInFlow) googleDone(ctx context.Context, w http.ResponseWriter, app googleApp, code string) {
-	g, plan, err := googleExchange(ctx, app, code, s.verifier, s.redirect)
+	s.mu.Lock()
+	verifier, redirect, legacyToo := s.verifier, s.redirect, s.legacyToo
+	s.mu.Unlock()
+	g, plan, err := googleExchange(ctx, app, code, verifier, redirect)
 	if err == nil {
 		err = keepLogin(ctx, func() error { return addGoogleLogin(app.agent, g.user, plan, g.auth) })
 	}
@@ -733,12 +778,38 @@ func (s *signInFlow) googleDone(ctx context.Context, w http.ResponseWriter, app 
 		signInPage(w, false, "Sign-in didn't finish", err.Error())
 		return
 	}
+	if app.agent == "antigravity" && legacyToo {
+		s.agyUnifiedNext(w, g.user)
+		return
+	}
 	using := false
 	if own, ok := geminiOwnLogin(); ok && app.agent == "gemini" && strings.EqualFold(own.user, g.user) {
 		using = true
 	}
 	s.finish(SignInState{State: "done", User: g.user, Plan: plan, Using: using})
 	signInPage(w, true, "You're signed in", fmt.Sprintf("%s is added to blackpie. You can close this tab.", g.user))
+}
+
+// agyUnifiedNext chains `agy login` after Antigravity's legacy OAuth
+// consent (temporary, when AgyLegacySignIn is on) so the account gets both
+// legacy and unified sign-ins.
+func (s *signInFlow) agyUnifiedNext(w http.ResponseWriter, user string) {
+	s.mu.Lock()
+	s.legacyStep, s.legacyFor = true, user
+	s.claimed, s.kept = false, false
+	s.mu.Unlock()
+	if err := startAgyCLISignIn(s, user); err != nil {
+		s.finish(SignInState{State: "failed", Error: err.Error()})
+		signInPage(w, false, "Sign-in didn't finish", err.Error())
+		return
+	}
+	st := s.status()
+	if !st.Opened && st.URL != "" {
+		w.Header().Set("Location", st.URL)
+		w.WriteHeader(http.StatusFound)
+		return
+	}
+	signInPage(w, true, "First sign-in done", fmt.Sprintf("%s is saved for agy 1.5.29 and earlier. Finish the second sign-in in the browser tab agy opened, then you can close this tab.", user))
 }
 
 // exchange trades the code for tokens and makes them into a login.
@@ -880,9 +951,17 @@ func codexLogin(idToken, accessToken, refreshToken, accountID string) (savedLogi
 // the old, so one refresh token stays in one place. Its kept usage
 // reading goes (StaleAllowance): it was read under the old sign-in, and
 // for a minute it would answer for the new one, a refusal and all.
-func addLogin(l savedLogin) (using bool, err error) {
+func addLogin(l savedLogin) (using bool, err error) { return addLoginNamed(&l) }
+
+// addLoginNamed is addLogin that gives in the name the account is kept
+// by: a second workspace of one email is "email · workspace" (codexName),
+// and what a sign-in does next by the account's name (the proxy picked
+// for it, @zzstar101 on X) is done to it, not to the first workspace.
+func addLoginNamed(in *savedLogin) (using bool, err error) {
+	l := *in
 	defer func() { // under the name it is kept by (codexName), once loginsMu is let go
 		if err == nil {
+			in.User = l.User
 			StaleAllowance(l.Agent, l.User)
 		}
 	}()
@@ -908,6 +987,14 @@ func addLogin(l savedLogin) (using bool, err error) {
 		// account is blackpie's alone, its own sign-in left as it is
 		using = false
 	}
+	if l.AccessOnly {
+		// kept access token only: Codex would renew it, so it is blackpie's
+		// alone, and never the one Codex holds here or in another folder
+		if signedIn && (sameLogin(live, l) || sameRefresh(live.Auth, l.Auth)) || codexHeldFolder(ls, l) != "" {
+			return false, errAccessOnlyHeld
+		}
+		using = false
+	}
 	if first := claudeStandIn(ls); !signedIn && l.Agent == "claude" && first != "" {
 		// logged out of Claude Code with accounts in blackpie: it stays so,
 		// as the user left it (a claude.ai sign-in beside blackpie's token
@@ -930,7 +1017,7 @@ func addLogin(l savedLogin) (using bool, err error) {
 	// Codex and blackpie both read it, or the next look would read the old
 	// ones back over them
 	held := ""
-	if l.Agent == "codex" && !using {
+	if l.Agent == "codex" && !using && !l.AccessOnly {
 		held = codexHeldFolder(ls, l)
 		l.Home = held
 	}

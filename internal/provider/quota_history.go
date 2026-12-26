@@ -48,15 +48,27 @@ const (
 	// a reset moved this much past the time between two readings is a
 	// window started again, not a reset read a little differently
 	quotaHistSlack = 5 * time.Minute
+	// a brief excursion (e.g. a vendor transiently returning 100% with
+	// reset = now + span, or omitting resetsAt for a poll) that returns
+	// to the exact same fixed-deadline cycle is a reading glitch, not a
+	// pair of real cycles
+	quotaGlitchMaxPoints = 4
+	quotaGlitchMaxSpan   = 30 * time.Minute
 )
 
 // QuotaPoint is one reading of a window: at At, Left percent was left;
 // the window began at Start and starts again at ResetsAt, when told.
+// Limit is the window's whole in its unit, kept for a window with no
+// reset that tells one: a pool of credits topped up by grants (Raccoon's
+// Daily pool, a Meoo account's daily login) changes its whole as it
+// goes, so a percent of one reading isn't one of the next, and what is
+// left in credits (Left of Limit) is what carries across a grant.
 type QuotaPoint struct {
 	At       time.Time  `json:"at"`
 	Left     float64    `json:"left"`
 	Start    *time.Time `json:"start,omitempty"`
 	ResetsAt *time.Time `json:"resetsAt,omitempty"`
+	Limit    float64    `json:"limit,omitempty"`
 }
 
 // StartsCycleAfter uses the same observed reset boundaries that history
@@ -95,6 +107,11 @@ func parseQuotaHist(b []byte) (quotaHist, error) {
 	h := quotaHist{}
 	if err := json.Unmarshal(b, &h); err != nil || h == nil {
 		return quotaHist{}, nil
+	}
+	for _, ws := range h {
+		for name, pts := range ws {
+			ws[name] = cleanQuotaGlitches(pts)
+		}
 	}
 	return h, nil
 }
@@ -226,13 +243,95 @@ func newCycle(a, b QuotaPoint) bool {
 	return moved > b.At.Sub(a.At)+quotaHistSlack || moved < -quotaHistSlack
 }
 
+// sameFixedCycle reports whether a and b belong to the same fixed-deadline
+// cycle: both carry a concrete deadline within quotaHistSlack of each other,
+// a's deadline had not passed by b, and b did not refill past a. Requiring
+// non-nil deadlines on both sides avoids merging a short active session
+// sandwiched between two idle (ResetsAt == nil) readings.
+func sameFixedCycle(a, b QuotaPoint) bool {
+	if a.ResetsAt == nil || b.ResetsAt == nil {
+		return false
+	}
+	if !a.ResetsAt.After(b.At) {
+		return false
+	}
+	if b.ResetsAt.Sub(*a.ResetsAt).Abs() > quotaHistSlack {
+		return false
+	}
+	return b.Left <= a.Left+5
+}
+
+// cleanQuotaGlitches drops brief transient cycle excursions (up to
+// quotaGlitchMaxPoints points spanning at most quotaGlitchMaxSpan) when the
+// reading immediately afterward returns to the same fixed-deadline cycle as
+// the reading before the excursion.
+func cleanQuotaGlitches(pts []QuotaPoint) []QuotaPoint {
+	if len(pts) < 3 {
+		return pts
+	}
+	type seg struct{ start, end int } // [start, end) in pts
+	var segs []seg
+	segStart := 0
+	for i := 1; i < len(pts); i++ {
+		if newCycle(pts[i-1], pts[i]) {
+			segs = append(segs, seg{segStart, i})
+			segStart = i
+		}
+	}
+	if len(segs) < 2 {
+		return pts // fewer than 3 segments: no sandwich possible
+	}
+	segs = append(segs, seg{segStart, len(pts)})
+
+	var kept []seg
+	removed := false
+	for i := 0; i < len(segs); i++ {
+		if len(kept) > 0 && i+1 < len(segs) {
+			prev := pts[kept[len(kept)-1].end-1]
+			first := pts[segs[i].start]
+			if newCycle(prev, first) {
+				count := 0
+				dropTo := -1
+				for j := i; j+1 < len(segs); j++ {
+					count += segs[j].end - segs[j].start
+					if count > quotaGlitchMaxPoints {
+						break
+					}
+					if pts[segs[j].end-1].At.Sub(first.At) > quotaGlitchMaxSpan {
+						break
+					}
+					if sameFixedCycle(prev, pts[segs[j+1].start]) {
+						dropTo = j
+						break
+					}
+				}
+				if dropTo >= i {
+					removed = true
+					i = dropTo
+					continue
+				}
+			}
+		}
+		kept = append(kept, segs[i])
+	}
+	if !removed {
+		return pts
+	}
+	out := make([]QuotaPoint, 0, len(pts))
+	for _, s := range kept {
+		out = append(out, pts[s.start:s.end]...)
+	}
+	return out
+}
+
 // pointOf is what w, read at at, says, if it is something to draw; a
 // reset told in seconds counts from now, when the windows were made. A
 // pool's window is drawn though it is aside for routing: it is the row
 // the card shows, where its models' own windows are not (max2020 on
 // Discord: an Antigravity card had no curve and no "runs out" line).
 func pointOf(w QuotaWindow, at, now time.Time) (QuotaPoint, bool) {
-	if w.Unlimited || w.Aside && !w.PoolWindow() || w.Family != "" || w.Name == "" || math.IsNaN(w.Used) {
+	// a window started again since its reading (NotReadSince) has no share read
+	if w.Unlimited || w.Aside && !w.PoolWindow() || w.NotReadSince != nil || w.Family != "" || w.Name == "" || math.IsNaN(w.Used) {
 		return QuotaPoint{}, false
 	}
 	p := QuotaPoint{At: at.UTC().Truncate(time.Second), Left: math.Round(max(0, min(100, 100-w.Used))*100) / 100}
@@ -240,6 +339,9 @@ func pointOf(w QuotaWindow, at, now time.Time) (QuotaPoint, bool) {
 	if reset == nil && w.ResetSecs > 0 {
 		r := now.Add(time.Duration(w.ResetSecs) * time.Second)
 		reset = &r
+	}
+	if reset == nil && w.Limit > 0 && !math.IsInf(w.Limit, 0) {
+		p.Limit = w.Limit
 	}
 	if reset != nil {
 		r := reset.UTC().Truncate(time.Second)
@@ -258,10 +360,27 @@ func addPoint(pts []QuotaPoint, n QuotaPoint) []QuotaPoint {
 	if k > 0 && !n.At.After(pts[k-1].At) {
 		return pts // not newer than what is kept
 	}
+	// If the trailing 1..quotaGlitchMaxPoints readings briefly broke away to a
+	// different/missing deadline and n returns to the exact prior fixed-deadline
+	// cycle, drop that transient glitch tail before folding n onto the real cycle.
+	if k >= 2 && newCycle(pts[k-1], n) {
+		minG := max(1, k-quotaGlitchMaxPoints)
+		for g := k - 1; g >= minG; g-- {
+			if pts[k-1].At.Sub(pts[g].At) > quotaGlitchMaxSpan {
+				break
+			}
+			if newCycle(pts[g-1], pts[g]) && sameFixedCycle(pts[g-1], n) {
+				pts = pts[:g]
+				k = g
+				break
+			}
+		}
+	}
 	if k >= 2 {
 		p1, p2 := pts[k-2], pts[k-1]
 		if !newCycle(p1, p2) && !newCycle(p2, n) {
-			flat := math.Abs(n.Left-p2.Left) < 0.05 && math.Abs(p2.Left-p1.Left) < 0.05
+			// a grant that changed the whole changed what is left too
+			flat := math.Abs(n.Left-p2.Left) < 0.05 && math.Abs(p2.Left-p1.Left) < 0.05 && n.Limit == p2.Limit && p2.Limit == p1.Limit
 			if flat || n.At.Sub(p1.At) < quotaHistGap {
 				pts[k-1] = n
 				return pts
@@ -362,7 +481,7 @@ func noteQuotaHistory(qs []SubscriptionQuota, now time.Time) {
 				last = before[k-1]
 			}
 			after := addPoint(before, p)
-			if len(after) != k || k > 0 && after[k-1] != last {
+			if len(after) != k || k > 0 && !samePoint(after[k-1], last) {
 				changed = true
 			}
 			h[key][name] = after
@@ -393,6 +512,7 @@ func mergeQuotaHist(a, b quotaHist) (changed bool) {
 				}
 				out = append(out, p)
 			}
+			out = cleanQuotaGlitches(out)
 			if !slices.EqualFunc(old, out, samePoint) {
 				a[key][name] = out
 				changed = true
@@ -404,7 +524,7 @@ func mergeQuotaHist(a, b quotaHist) (changed bool) {
 
 func samePoint(x, y QuotaPoint) bool {
 	eq := func(a, b *time.Time) bool { return a == nil && b == nil || a != nil && b != nil && a.Equal(*b) }
-	return x.At.Equal(y.At) && x.Left == y.Left && eq(x.Start, y.Start) && eq(x.ResetsAt, y.ResetsAt)
+	return x.At.Equal(y.At) && x.Left == y.Left && x.Limit == y.Limit && eq(x.Start, y.Start) && eq(x.ResetsAt, y.ResetsAt)
 }
 
 // QuotaHistoryData is this computer's history as kept, for the usage sync

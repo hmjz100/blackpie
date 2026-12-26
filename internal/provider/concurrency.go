@@ -23,13 +23,11 @@ func (p Provider) Concurrency() int {
 // at once, as it lists it now; 0 for none, or for a provider no plugin
 // gives.
 func (p Provider) PluginConcurrency() int {
-	if !p.IsPlugin() {
+	pp, ok := p.pluginProvider()
+	if !ok {
 		return 0
 	}
-	if cur, ok := PluginOf(p.ID); ok {
-		return max(cur.MaxConcurrency, 0)
-	}
-	return max(p.Account.plugin.MaxConcurrency, 0)
+	return max(pp.MaxConcurrency, 0)
 }
 
 // AtOnce is how many of the provider's accounts or keys take requests at
@@ -55,13 +53,11 @@ func (p Provider) AtOnce() int {
 // says may take requests at the same time, as it lists it now; 0 for none,
 // or for a provider no plugin gives.
 func (p Provider) PluginAtOnce() int {
-	if !p.IsPlugin() {
+	pp, ok := p.pluginProvider()
+	if !ok {
 		return 0
 	}
-	if cur, ok := PluginOf(p.ID); ok {
-		return min(max(cur.MaxAccounts, 0), MaxLimit)
-	}
-	return min(max(p.Account.plugin.MaxAccounts, 0), MaxLimit)
+	return min(max(pp.MaxAccounts, 0), MaxLimit)
 }
 
 // SetAtOnce sets how many of the provider's accounts or keys take requests
@@ -418,5 +414,20 @@ func SetRPM(id string, n int) error {
 		return err
 	}
 	p.MaxRPM = n
+	return Save(*p)
+}
+
+// SetFirstToken sets how many seconds each of a provider's streamed
+// replies may take to begin before its next key or account is asked, 0
+// for none of its own (GoForceX on X).
+func SetFirstToken(id string, n int) error {
+	if n < 0 || n > FirstTokenLongest {
+		return fmt.Errorf("a first token's wait is from 0 (none of its own) to %d seconds, not %d", FirstTokenLongest, n)
+	}
+	p, err := Find(id)
+	if err != nil {
+		return err
+	}
+	p.FirstToken = n
 	return Save(*p)
 }

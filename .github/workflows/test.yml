@@ -72,7 +72,7 @@ jobs:
           - os: macos-15-intel
             check: ${{ inputs.full_macos && 'full' || 'smoke' }}
     runs-on: ${{ matrix.os }}
-    timeout-minutes: ${{ matrix.check == 'smoke' && 20 || 360 }}
+    timeout-minutes: ${{ matrix.check == 'smoke' && 30 || 360 }}
 
     steps:
       - uses: actions/checkout@v4
@@ -153,11 +153,15 @@ jobs:
 
       - name: macOS app smoke
         if: matrix.check == 'smoke'
-        timeout-minutes: 10
+        timeout-minutes: 15
         run: |
           make app VERSION=ci
           plutil -lint blackpie.app/Contents/Info.plist
           blackpie.app/Contents/MacOS/blackpie --version
+          GOOS=darwin GOARCH=arm64 CGO_ENABLED=1 make app VERSION=ci
+          test "$(lipo -archs blackpie.app/Contents/MacOS/blackpie)" = "arm64"
+          codesign --force --sign - blackpie.app
+          codesign --verify --strict blackpie.app
 
       # Windows skips the Test step above, so the two plugin stderr tests run
       # here. The end-to-end one needs bun on PATH; without it it skips.
@@ -236,6 +240,13 @@ jobs:
       - name: Windows VS Code detection
         if: runner.os == 'Windows'
         run: go test -v -count=1 ./internal/agent -run '^TestVSCodeDetected$'
+
+      # The Installed apps entry is written in HKCU under test-only keys,
+      # and the shortcut in a temporary folder. Run them on Windows: the
+      # entry's name is what winget matches packages by (liushiqi on X).
+      - name: Windows Installed apps entry
+        if: runner.os == 'Windows'
+        run: go test -v -count=1 ./internal/shortcut -run '^Test(Write|InstalledAppsEntry|OwnUninstall)'
 
   cli:
     name: cli (${{ matrix.goos }}/${{ matrix.goarch }}, nogui)

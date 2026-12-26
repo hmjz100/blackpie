@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 
@@ -31,6 +32,13 @@ type Target struct {
 	// SkillsAlso are agents whose skills this one reads as well, as
 	// OpenCode reads Claude Code's.
 	SkillsAlso []string
+	// SameSkills are the other agents whose skills folder is this one's,
+	// links followed, and SameMCP those whose MCP file is this one's
+	// (twins): Antigravity's app and agy, both in ~/.gemini/config. A
+	// skill or server given to one is the other's too, so the library
+	// gives it to all or none (twins.go, ggbr on Discord).
+	SameSkills []string
+	SameMCP    []string
 	// MCPVia is the extension the agent reads its MCP servers through, for
 	// one that has none of its own.
 	MCPVia string
@@ -38,7 +46,9 @@ type Target struct {
 	Note string
 	// Copy is an agent that gets a copy of each skill, made again when
 	// the library's changes, rather than a link: one in a WSL distro,
-	// which can't follow a link to a Windows folder.
+	// which can't follow a link to a Windows folder, one that can't use a
+	// link (linkBlind: Antigravity), and on Windows one that skips a
+	// junction (skipsJunctions).
 	Copy bool
 	// Desktop are Claude Desktop's skills-plugin folders, one for each
 	// account (desktop_skills.go): each gets a copy of the skills and their
@@ -143,12 +153,17 @@ func targetOf(a *agent.Agent) *Target {
 		t.Agent = &named
 	}
 	switch a.ID {
-	case "claude":
+	case "claude", "cc-haha":
+		// cc-haha, a fork of Claude Code, reads Claude Code's own files
+		// (its CLAUDE_CONFIG_DIR, else ~/.claude, and ~/.claude.json), so
+		// the two are twins; Claude Code's settings.json is Claude Code's
 		d := claudeDir()
 		t.Instructions = filepath.Join(d, "CLAUDE.md")
 		t.MCP = &mcpFile{Path: claudeJSON(), Format: fmtClaude}
 		t.Skills = filepath.Join(d, "skills")
-		t.Settings = filepath.Join(d, "settings.json")
+		if a.ID == "claude" {
+			t.Settings = filepath.Join(d, "settings.json")
+		}
 	case "codex":
 		d := codexDir()
 		t.Instructions = filepath.Join(d, "AGENTS.md")
@@ -160,7 +175,7 @@ func targetOf(a *agent.Agent) *Target {
 		t.Instructions = filepath.Join(d, "GEMINI.md")
 		t.MCP = &mcpFile{Path: filepath.Join(d, "settings.json"), Format: fmtGemini}
 		t.Skills = filepath.Join(d, "skills")
-	case "agy":
+	case "agy", "antigravity":
 		// Antigravity — the app and agy alike — reads its user-wide
 		// customizations from ~/.gemini/config: GEMINI.md there (as well as
 		// Gemini CLI's ~/.gemini/GEMINI.md), mcp_config.json and skills
@@ -171,6 +186,8 @@ func targetOf(a *agent.Agent) *Target {
 		t.Instructions = filepath.Join(d, "GEMINI.md")
 		t.MCP = &mcpFile{Path: filepath.Join(d, "mcp_config.json"), Format: fmtAntigravity}
 		t.Skills = filepath.Join(d, "skills")
+		t.Copy = skipsLinks(a.ID)
+		t.SharedToo = since(agyVersion(a), agySharedSince[a.ID])
 	case "opencode", "deveco":
 		// DevEco Code is OpenCode's fork and reads as it does: AGENTS.md
 		// in its config folder, else Claude Code's CLAUDE.md, skills there
@@ -239,6 +256,19 @@ func targetOf(a *agent.Agent) *Target {
 		t.Override = filepath.Join(d, "AGENTS.override.md")
 		t.MCP = &mcpFile{Path: filepath.Join(d, "mcp.json"), Format: fmtPiNative}
 		t.Skills = filepath.Join(d, "skills")
+	case "feynman":
+		// Feynman runs its bundled Pi 1.7.0 on its own agent folder
+		// (agent.feynmanDir; Companion-Inc/feynman src/pi/runtime.ts).
+		// Its --system-prompt replaces Pi's preamble only: Pi still adds
+		// AGENTS.override.md, else the first there is of AGENTS.md,
+		// AGENTS.MD, CLAUDE.md and CLAUDE.MD (dist/core/resource-loader.js,
+		// system-prompt.js), and reads its mcp.json (extensions/mcp/
+		// config.js) and its skills
+		d := a.Dir
+		t.Instructions = firstThere(d, "AGENTS.md", "AGENTS.MD", "CLAUDE.md", "CLAUDE.MD")
+		t.Override = filepath.Join(d, "AGENTS.override.md")
+		t.MCP = &mcpFile{Path: filepath.Join(d, "mcp.json"), Format: fmtPiNative}
+		t.Skills = filepath.Join(d, "skills")
 	case "goose":
 		t.Instructions = filepath.Join(filepath.Dir(a.Path), ".goosehints")
 		t.MCP = &mcpFile{Path: a.Path, Format: fmtGoose}
@@ -269,6 +299,7 @@ func targetOf(a *agent.Agent) *Target {
 		t.MCP = &mcpFile{Path: a.Path, Format: fmtCrush}
 		t.Skills = filepath.Join(filepath.Dir(a.Path), "skills")
 		t.SkillsAlso = []string{"claude"}
+		t.Copy = skipsJunctions(a.ID)
 	case "zcode":
 		// ZCode's own servers are its cli/config.json's mcp.servers (the
 		// app's MCP settings write there); AGENTS.md and skills beside it
@@ -657,6 +688,12 @@ func wslTargetOf(a *agent.Agent) *Target {
 		t.Override = filepath.Join(d, "AGENTS.override.md")
 		t.MCP = &mcpFile{Path: filepath.Join(d, "mcp.json"), Format: fmtPiNative}
 		t.Skills = filepath.Join(d, "skills")
+	case "feynman":
+		d := j(h, ".feynman", "agent")
+		t.Instructions = firstThere(d, "AGENTS.md", "AGENTS.MD", "CLAUDE.md", "CLAUDE.MD")
+		t.Override = filepath.Join(d, "AGENTS.override.md")
+		t.MCP = &mcpFile{Path: filepath.Join(d, "mcp.json"), Format: fmtPiNative}
+		t.Skills = filepath.Join(d, "skills")
 	case "gemini":
 		// as targetOf's, under the distro's home
 		d := j(h, ".gemini")
@@ -819,6 +856,9 @@ func targets(gone bool) []*Target {
 // running now: none is a target, as its files can't be opened without
 // starting the distro, but the page lists them (asleepView). Each running
 // one's places are kept for when it is stopped (keepShape).
+// detectAgents lists every agent, as agent.All does; a var for tests.
+var detectAgents = agent.All
+
 func targetsAsleep(gone bool) ([]*Target, []*agent.Agent) {
 	var out []*Target
 	var asleep []*agent.Agent
@@ -826,7 +866,7 @@ func targetsAsleep(gone bool) ([]*Target, []*agent.Agent) {
 	for _, a := range apps() {
 		own[a.ID] = true
 	}
-	for _, a := range agent.All() {
+	for _, a := range detectAgents() {
 		// the agents here, and a folder an agent shares with its vendor's
 		// other app when only that app is here: the Cursor editor reads
 		// ~/.cursor's mcp.json and skills with no cursor-agent installed
@@ -861,7 +901,9 @@ func targetsAsleep(gone bool) ([]*Target, []*agent.Agent) {
 			out = append(out, t)
 		}
 	}
+	agySharedBoth(out)
 	readsWith(out)
+	sameWith(out)
 	for _, t := range out {
 		if t.Agent.WSL != "" {
 			keepShape(t)
@@ -890,7 +932,7 @@ func (l *Library) held(have []*Target) []*Target {
 			slices.ContainsFunc(l.Hooks, func(h *Hook) bool { return slices.Contains(h.Agents, id) })
 	}
 	var out []*Target
-	for _, a := range append(apps(), agent.All()...) {
+	for _, a := range append(apps(), detectAgents()...) {
 		if in[a.ID] || a.WSL != "" || !has(a.ID) {
 			continue
 		}
@@ -903,9 +945,111 @@ func (l *Library) held(have []*Target) []*Target {
 	return out
 }
 
+// junctionBlind are the agents that, on Windows, skip a junction in a
+// skills folder while they take a folder or a symlink there: Go programs
+// whose walk keeps an entry only when it IsDir or is a ModeSymlink, and Go
+// from 1.23 lists a junction as neither but ModeIrregular. Antigravity,
+// the app and agy alike (customizations' discoverInSubDirsFiltered, #5107,
+// #6610), and Crush (internal/skills on fastwalk with Follow, which follows
+// only a ModeSymlink). blackpie's link on Windows is a junction when the
+// user may not make a symlink (dirLink, #973), so these get copies there:
+// GetAllSkills of Antigravity 2.30's language server and Crush 0.101's
+// prompt list a skill in a folder or behind a symlink, and not one behind
+// a junction.
+var junctionBlind = []string{"agy", "antigravity", "crush"}
+
+// linkOS is the system blackpie's links are made on, runtime.GOOS but in a
+// test.
+var linkOS = runtime.GOOS
+
+// skipsJunctions is whether the agent skips blackpie's links in its skills
+// folders on this system (junctionBlind).
+func skipsJunctions(id string) bool {
+	return linkOS == "windows" && slices.Contains(junctionBlind, id)
+}
+
+// linkBlind are the agents that can't use a skill blackpie gives them
+// through a link, on every system, and use a real folder in its place.
+// agy 1.5.14 on macOS lists a copied <project>/.agents/skills/<skill> and
+// not the symlink to the library's (#7506, jinpwng on X; agy --print
+// /skills, with a control repository listing none). agy 1.5.29 and 1.5.30
+// on macOS list a skill behind a symlink in ~/.gemini/config/skills, but
+// refuse a read_file of its SKILL.md through that link ("Matches hardcoded
+// system protection boundary rule", no prompt, no rule over it), wherever
+// the link leads: ~/Documents too. The same file asked for at its real
+// path is read, and so is a real file in ~/.gemini/config (#9867,
+// kanshenmekanbiu on X). The app reads skills through the same
+// customizations walk as agy, from the same folder (junctionBlind), so it
+// is taken alike.
+var linkBlind = []string{"agy", "antigravity"}
+
+// skipsLinks is whether the agent is given copies of its skills rather
+// than blackpie's links, in its own folder and a project's, on this system:
+// one that can't use a link (linkBlind) or, on Windows, skips a junction
+// (skipsJunctions).
+func skipsLinks(id string) bool {
+	return skipsJunctions(id) || slices.Contains(linkBlind, id)
+}
+
+// projectCopies is whether the agent is given a copy in a project's
+// skills folder rather than blackpie's link.
+func projectCopies(id string) bool { return skipsLinks(id) }
+
+// baseID is the agent's id without its WSL distro or profile.
+func baseID(t *Target) string {
+	id, _, _ := strings.Cut(t.Agent.ID, "@")
+	id, _, _ = strings.Cut(id, "#")
+	return id
+}
+
+// sharedCopies is whether blackpie's entries in ~/.agents/skills are copies
+// rather than links: an agent that reads that folder (from agy 1.5.16 and
+// the app 2.36.0, agySharedSince) can't use a link there (linkBlind).
+// Every other reader of the folder takes a real folder as well, and the
+// agy that reads it is given no entry of its own beside it, which it
+// would list as a second skill by the name (#8390).
+func sharedCopies(all []*Target) bool {
+	return slices.ContainsFunc(all, func(t *Target) bool {
+		return !t.Gone && t.Agent.WSL == "" && t.readsSharedDir() && slices.Contains(linkBlind, baseID(t))
+	})
+}
+
+// agy reads ~/.agents/skills from 1.5.16 (its bundled CHANGELOG: "Added
+// discovery of user-global skills in ~/.agents/skills", a skill by the
+// same name in ~/.gemini taking precedence). The Antigravity app reads it
+// through the same customizations code; 2.36.0 is the first it was seen
+// in (#8390, with agy 1.5.20), and an app or agy whose version isn't
+// known is taken for one before, given its own link as until now.
+var agySharedSince = map[string]string{"agy": "1.5.16", "antigravity": "2.36.0"}
+
+// agyVersion is agy's version, or the Antigravity app's; "" when not
+// known.
+var agyVersion = func(a *agent.Agent) string {
+	if a.ID == "antigravity" {
+		return a.AppVersion()
+	}
+	return a.InstalledVersion()
+}
+
+// agySharedBoth keeps agy's and the Antigravity app's own links while
+// either one reads no ~/.agents/skills: the two read the one
+// ~/.gemini/config/skills, so a link left out for the app would be gone
+// for an older agy too.
+func agySharedBoth(ts []*Target) {
+	var pair []*Target
+	for _, t := range ts {
+		if t.Agent.ID == "agy" || t.Agent.ID == "antigravity" {
+			pair = append(pair, t)
+		}
+	}
+	if len(pair) == 2 && pair[0].SharedToo != pair[1].SharedToo {
+		pair[0].SharedToo, pair[1].SharedToo = false, false
+	}
+}
+
 // readsShared are the agents that read ~/.agents/skills as well as their
-// own folder (each one's docs or source).
-var readsShared = []string{"codex", "gemini", "opencode", "deveco", "crush", "dsh", "commandcode", "devin", "droid", "cline", "grok", "grok-app", "fx", "alma"}
+// own folder (each one's docs or source). Feynman's bundled Pi 1.7.0 reads it too.
+var readsShared = []string{"codex", "gemini", "opencode", "deveco", "crush", "dsh", "commandcode", "devin", "droid", "cline", "grok", "grok-app", "fx", "alma", "feynman"}
 
 // Pi reads ~/.agents/skills from 0.54.0 (2026-02-19, its CHANGELOG: "Added
 // default skill auto-discovery for .agents/skills locations … global

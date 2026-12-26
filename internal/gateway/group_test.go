@@ -35,13 +35,16 @@ func (k *keyed) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 func fresh(t *testing.T) {
 	t.Helper()
+	// a rest an earlier test's request narrows in the background is done
+	// before this test resets, or swaps, what it reads (awaitAllowance)
+	narrowing.Wait()
 	home := t.TempDir() // no agent signed in
 	t.Setenv("HOME", home)
 	t.Setenv("USERPROFILE", home) // Windows finds the home there
 	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
 	t.Setenv("XDG_CACHE_HOME", t.TempDir())
 	restingUntil.Lock()
-	restingUntil.m = map[string]time.Time{}
+	restingUntil.m, restingUntil.note = map[string]time.Time{}, map[string]Rest{}
 	restingUntil.Unlock()
 	sticks.Lock()
 	sticks.m = map[string]stick{}
@@ -74,7 +77,7 @@ func fresh(t *testing.T) {
 // rather than a turn on, or with a failure already counted.
 func forgetRouting() {
 	routed.Lock()
-	routed.used, routed.failures, routed.slow, routed.answered = map[string]tokenUse{}, map[string]int{}, map[string]slowRun{}, map[string]time.Time{}
+	routed.used, routed.failures, routed.slow, routed.overloads, routed.answered = map[string]tokenUse{}, map[string]int{}, map[string]slowRun{}, map[string]slowRun{}, map[string]time.Time{}
 	routed.Unlock()
 	routes.Forget()
 }

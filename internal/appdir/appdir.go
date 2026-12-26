@@ -45,6 +45,9 @@ import (
 )
 
 const (
+	// AppName is the folder name blackpie keeps its own config, cache,
+	// logs and Windows WebView2 profile under.
+	AppName = "blackpie"
 	// DataName is the folder beside blackpie that makes it portable and
 	// holds its files.
 	DataName = "data"
@@ -187,13 +190,13 @@ var sharedFolder = func(dir string) bool {
 // with no home folder.
 func installed() string {
 	if x := os.Getenv("XDG_CONFIG_HOME"); rooted(x) {
-		return filepath.Join(x, "blackpie")
+		return filepath.Join(x, AppName)
 	}
 	h, err := Home()
 	if err != nil {
 		return ""
 	}
-	return filepath.Join(h, ".config", "blackpie")
+	return filepath.Join(h, ".config", AppName)
 }
 
 // Beside is the folder a portable blackpie run from exe keeps its data folder
@@ -239,9 +242,9 @@ func Config() string {
 		return p
 	}
 	if x := os.Getenv("XDG_CONFIG_HOME"); rooted(x) {
-		return Join(x, "blackpie")
+		return Join(x, AppName)
 	}
-	return Join(Join(mustHome(), ".config"), "blackpie")
+	return Join(Join(mustHome(), ".config"), AppName)
 }
 
 // Redirected is the folder blackpie keeps its files in when it is opened
@@ -258,7 +261,7 @@ func Redirected() string {
 	if err != nil {
 		return ""
 	}
-	if def := filepath.Join(h, ".config", "blackpie"); filepath.Clean(def) != filepath.Clean(Config()) {
+	if def := filepath.Join(h, ".config", AppName); filepath.Clean(def) != filepath.Clean(Config()) {
 		return def
 	}
 	return ""
@@ -273,12 +276,25 @@ func Cache() string {
 	return InstalledCache()
 }
 
-// InstalledCache is Cache of an installed blackpie.
+// InstalledCache is Cache of an installed blackpie. On Windows, when
+// XDG_CACHE_HOME points directly at %LOCALAPPDATA%, it resolves to
+// %LOCALAPPDATA%\blackpie\cache so it shares InstalledSystemCache instead of
+// overlapping sibling webview2/logs folders.
 func InstalledCache() string {
 	if x := os.Getenv("XDG_CACHE_HOME"); rooted(x) {
-		return Join(x, "blackpie")
+		if runtime.GOOS == "windows" && SameCachePath(x, localAppData()) {
+			return Join(Join(x, AppName), "cache")
+		}
+		return Join(x, AppName)
 	}
-	return Join(Join(mustHome(), ".cache"), "blackpie")
+	return Join(Join(mustHome(), ".cache"), AppName)
+}
+
+func localAppData() string {
+	if local := os.Getenv("LOCALAPPDATA"); rooted(local) {
+		return local
+	}
+	return filepath.Join(mustHome(), "AppData", "Local")
 }
 
 // Logs is the folder the desktop app writes its log in, where each system
@@ -298,35 +314,45 @@ func logsOn(goos string) string {
 	}
 	switch goos {
 	case "darwin":
-		return filepath.Join(mustHome(), "Library", "Logs", "blackpie")
+		return filepath.Join(mustHome(), "Library", "Logs", AppName)
 	case "windows":
-		local := os.Getenv("LOCALAPPDATA")
-		if !rooted(local) {
-			local = filepath.Join(mustHome(), "AppData", "Local")
-		}
-		return filepath.Join(local, "blackpie", "logs")
+		return filepath.Join(localAppData(), AppName, "logs")
 	}
 	if x := os.Getenv("XDG_STATE_HOME"); rooted(x) {
-		return filepath.Join(x, "blackpie")
+		return filepath.Join(x, AppName)
 	}
-	return filepath.Join(mustHome(), ".local", "state", "blackpie")
+	return filepath.Join(mustHome(), ".local", "state", AppName)
+}
+
+// InstalledWebView is WebView of an installed blackpie on Windows
+// (%LOCALAPPDATA%\blackpie\webview2), independent of the executable name so
+// test/preview binaries never create %APPDATA%\<exe-name> folders. Off
+// Windows it is "".
+func InstalledWebView() string {
+	return installedWebViewOn(runtime.GOOS)
+}
+
+func installedWebViewOn(goos string) string {
+	if goos != "windows" {
+		return ""
+	}
+	return filepath.Join(localAppData(), AppName, "webview2")
 }
 
 // WebView is the folder the Windows webview (WebView2) keeps its profile
-// in — its cache, cookies and the pages' storage — or "" for its own
-// default. Installed, that default is %APPDATA%\<exe name>, as it always
-// was, so nothing kept there is lost; portable, it is data\webview2, so a
-// portable blackpie leaves no blackpie.exe folder in the user's AppData (#508).
+// in — its cache, cookies and the pages' storage. Portable, it is
+// data\webview2; installed on Windows, it is %LOCALAPPDATA%\blackpie\webview2
+// regardless of executable filename; off Windows, "".
 func WebView() string {
 	if p := Portable(); p != "" {
 		return filepath.Join(p, "webview2")
 	}
-	return ""
+	return InstalledWebView()
 }
 
 // SystemCache is the cache folder the OS names for blackpie
-// (~/Library/Caches/blackpie on a Mac, %LocalAppData%\blackpie on Windows),
-// which a few caches have always used; portable, it is Cache.
+// (~/Library/Caches/blackpie on a Mac, %LocalAppData%\blackpie\cache on Windows),
+// which a few caches have always used; portable, it is Cache or system-cache.
 func SystemCache() (string, error) {
 	d, err := InstalledSystemCache()
 	if err != nil {
@@ -342,12 +368,21 @@ func SystemCache() (string, error) {
 }
 
 // InstalledSystemCache is the OS cache root, before portable selection.
+// On Windows it is placed in %LOCALAPPDATA%\blackpie\cache so it stays a
+// sibling of webview2 and logs under %LOCALAPPDATA%\blackpie.
 func InstalledSystemCache() (string, error) {
 	d, err := os.UserCacheDir()
 	if err != nil {
 		return "", err
 	}
-	return filepath.Join(d, "blackpie"), nil
+	return installedSystemCacheOn(runtime.GOOS, d), nil
+}
+
+func installedSystemCacheOn(goos, userCacheDir string) string {
+	if goos == "windows" {
+		return filepath.Join(userCacheDir, AppName, "cache")
+	}
+	return filepath.Join(userCacheDir, AppName)
 }
 
 // SameCachePath compares the two resolved cache paths. Migration separately

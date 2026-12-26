@@ -1,5 +1,40 @@
 # Dropdown browser regression
 
+`provider-model-context.test.cjs` checks the provider editor's exact context
+counts in model tooltips, including 128K, 200K, 256K, 300K, 960K and 1M,
+in all five languages at 1100px and 420px on Chromium and WebKit (#6635).
+`model-context-tooltip.test.cjs` runs the production model-list insertion
+without a browser, including unknown windows and existing tooltip text.
+
+`model-settings-sheet.test.cjs` checks that a provider's Model settings
+opens in a sheet of its own over its editor (jwaitq on Discord), the editor
+inert under it and the focus in it, and that a model chip's right-click has
+Model settings…, which opens the sheet on that model alone, with no search
+and no field focused. A name typed and left by Done is kept in the draft and sent by
+the editor's Save; Escape, Done and a click beside it close the sheet and
+not the editor, and an Escape in a field puts back what was typed. In all
+five languages at 900px and 420px (reduced motion) on Chromium and WebKit;
+`ARTIFACT_DIR` keeps a screenshot of each.
+
+`model-sheet-centred.test.cjs` checks that the sheet stands in the middle
+of what the veil covers (the window; the Mac app's begins under its bar),
+from the Model settings button and from a model's right-click (jwaitq on
+Discord), in the Windows, Linux and Mac apps and a browser, at 1049x997,
+897x998 and 420x820. A list taller than the window is as far from its
+foot as from its top and scrolls inside; typed in, its top stays while the
+search narrows it, and a resized window centres it again. In all five
+languages on Chromium and WebKit; `BLACKPIE_ASSETS` selects older assets to
+see it fail, `ARTIFACT_DIR` keeps Chinese screenshots.
+
+`media-select-all.test.cjs` checks that a provider editor's Image models
+have the chat models' Select all / Select none row (jimlee0824v2 on X: ~35
+image models unticked one by one), in the same classes and computed style.
+Select none unticks the list, Select all ticks it back, Save writes
+hiddenDrawers, a hidden id the list no longer has stays hidden, and a list
+of one has no row. In all five languages at 1000px and 360px on Chromium
+and WebKit; the API is faked, and `BLACKPIE_ASSETS` selects older assets to
+see it fail.
+
 `modal-backdrop.test.cjs` checks the modal's computed backdrop filter using
 the real stylesheet and platform marker: Windows desktop windows and panels
 keep the dimming veil without filtering, while browser pages, macOS and Linux
@@ -649,22 +684,31 @@ model's name (#968): a new group named "GPT 6.1 Sol" is said and sent as
 `group/gpt-6.1-sol`, and `groupSlug` folds a run of dots and trims them at the
 ends as `provider.GroupSlug` does, in English and Chinese, Chromium and WebKit.
 
-`group-new-head.test.cjs` checks that a routing group of any models can be
-made from the top of the Routing page, in Chromium and WebKit, English and
+`group-new-head.test.cjs` checks that a routing group of any models is made
+from the Routing groups page's toolbar, in Chromium and WebKit, English and
 Chinese (mintonight, #944: the groups' New group sat below the requests, so
-only found groups were used). The page's head has New group with a plus and a
-tooltip saying what a group is, in sight while the groups are below the fold;
-its click opens an empty group's editor, brings it into view and focuses its
-name. The groups' own New group has the plus too. No left-border accent.
+only found groups were used). New group is in sight on arrival, with a plus
+and a tooltip saying what a group is; its click opens an empty group's
+editor, brings it into view and focuses its name, and a draft is replaced
+only after Discard. No left-border accent.
+
+`routing-groups-page.test.cjs` checks that routing groups have a page of
+their own, after Routing in the sidebar: its toolbar holds the filter, how
+many groups there are and how many are on, Import, Select and New group as
+the one filled button, in sight on arrival; the list follows, then Settings
+(found groups, the names in agents' lists). The Routing page has no groups
+and no jump to them. A request's group opens the groups page on its row, and
+`?view=groups&newgroup=` opens a new group there. Every language, Chromium
+and WebKit, at 1280px, 640px and 420px, with no sideways scroll.
 
 `name-suffix-where-named.test.cjs` checks the setting that says whether a
 provider's name or "· routing group" follows a name in the agents' lists (#868)
 where names are given, in Chromium and WebKit, English and Chinese. The
-provider editor's Names & levels has its three choices and says what the lists
-show. For the groups it is one setting for all of them, so it sits over the
-groups on Routing (PAMI on Discord: in one group's editor it read as that
-group's): a group's editor has no choices, only what its group will be called
-and that it is set above; a pick there posts settings/plain-names once and the
+provider editor's Names, prices & levels has its three choices and says what the lists
+show. For the groups it is one setting for all of them, so it sits under the
+list on the Routing groups page (PAMI on Discord: in one group's editor it read
+as that group's): a group's editor has no choices, only what its group will be
+called and that it is set under the list; a pick there posts settings/plain-names once and the
 open editor's line follows it with its unsaved name. No click scrolls, nothing
 native, no left border, and every string has its Chinese, Japanese and German.
 
@@ -716,13 +760,6 @@ without the provider" (love1sbug on X): off by default, On posts
 back, neither click scrolls the page, the row is drawn in gateway mode, and
 nothing runs out of the row or the page sideways at 420px and 900px. Every
 language, Chromium and WebKit.
-
-`routing-steady.test.cjs` scrolls the Routing page down to its routing groups,
-opens one in its editor and types into its name, then streams six requests in
-from the trace (new agents and accounts on the stage, failures and retries in
-the story, the lists growing): the groups and the editor stay where they are
-on the screen on every layout and scroll, the view's scrollTop moving by just
-what grew above them, and the field keeps its focus and what was typed.
 
 `routing-flood.test.cjs` takes the Routing page out of sight three ways
 (#302): the window hidden, the window covered and drawing no frames
@@ -1653,6 +1690,12 @@ rest, tagged "proxy not reachable", in English and Chinese, never "an error
 another account wouldn't fix"; picking the request doesn't move the page.
 Chromium and WebKit, API faked.
 
+`proxy-down.test.cjs` opens Settings → Network with the proxy on Auto and
+a system proxy on loopback that nothing listens on (@bitssly on X: a VPN
+app turned off left Windows' proxy at its port). The proxy line names the
+address found and says requests go direct until it runs again, in all five
+languages, at 1100px and 420px, Chromium and WebKit. The API is faked.
+
 `s3-sync.test.cjs` sets up sync to an S3 bucket from Settings (#296). It
 works as follows, in English and Chinese:
 
@@ -1956,9 +1999,9 @@ groups" (只通过路由分组使用; 悠悠哥 on Discord: hy4 vanished from th
 The model picker's filter, finding such a model, says why it isn't offered:
 hy3, in the group Mine, is reached by picking Mine ("Pick Mine" sets it);
 hy4, in no group, can't be used, and "Make a routing group of it" opens the
-Routing page on a new group of it, added with `members: ["hunyuan/hy4"]`.
+Routing groups page on a new group of it, added with `members: ["hunyuan/hy4"]`.
 The provider's editor names its models in no group under the tick (not once
-unticked), each a click from a group; `?view=routing&newgroup=` opens the
+unticked), each a click from a group; `?view=groups&newgroup=` opens the
 window on one, and the tray panel asks `window/main` for it. The page doesn't
 move, no left-border accent; English and Chinese, Chromium and WebKit.
 

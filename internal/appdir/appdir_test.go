@@ -130,7 +130,11 @@ func TestFolders(t *testing.T) {
 	if Portable() != "" || Config() != filepath.Join(r, "cfg", "blackpie") || Cache() != filepath.Join(r, "cache", "blackpie") {
 		t.Errorf("installed: portable %q, config %q, cache %q", Portable(), Config(), Cache())
 	}
-	if d, _ := SystemCache(); filepath.Base(d) != "blackpie" {
+	if d, _ := SystemCache(); runtime.GOOS == "windows" {
+		if filepath.Base(d) != "cache" || filepath.Base(filepath.Dir(d)) != "blackpie" {
+			t.Errorf("installed windows system cache %q", d)
+		}
+	} else if filepath.Base(d) != "blackpie" {
 		t.Errorf("installed system cache %q", d)
 	}
 
@@ -155,15 +159,27 @@ func TestFolders(t *testing.T) {
 }
 
 // #508: portable, WebView2's profile goes into the data folder, not
-// %APPDATA%\blackpie.exe; installed, it is left at WebView2's default.
+// %APPDATA%\<exe name>; installed on Windows, it stays fixed at
+// %LOCALAPPDATA%\blackpie\webview2 regardless of executable filename.
 func TestWebView(t *testing.T) {
 	t.Setenv("APPIMAGE", "")
 	r := root(t)
+	local := filepath.Join(r, "local")
+	t.Setenv("LOCALAPPDATA", local)
 	t.Cleanup(func() { UseExecutable("") })
 
 	UseExecutable("")
-	if got := WebView(); got != "" {
-		t.Errorf("installed: WebView() = %q, want the default", got)
+	if got, want := WebView(), InstalledWebView(); got != want {
+		t.Errorf("installed: WebView() = %q, want %q", got, want)
+	}
+	if got, want := installedWebViewOn("windows"), filepath.Join(local, "blackpie", "webview2"); got != want {
+		t.Errorf("windows installed WebView = %q, want %q", got, want)
+	}
+	if got, want := installedSystemCacheOn("windows", local), filepath.Join(local, "blackpie", "cache"); got != want {
+		t.Errorf("windows installed SystemCache = %q, want %q", got, want)
+	}
+	if got := installedWebViewOn("linux"); got != "" {
+		t.Errorf("linux installed WebView = %q, want empty", got)
 	}
 	exe := touch(t, filepath.Join(r, "port", "blackpie.exe"))
 	touch(t, filepath.Join(r, "port", ".portable"))

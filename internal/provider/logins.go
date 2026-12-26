@@ -10,6 +10,7 @@ package provider
 
 import (
 	"bytes"
+	"cmp"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -61,9 +62,18 @@ type Login struct {
 	// Token is a Claude account added by a setup-token: blackpie's
 	// requests use it, Claude Code itself can't be signed in to it.
 	Token bool `json:"token,omitempty"`
+	// OffUntil is when an account the user stopped using for a while is
+	// used again by itself (login_off_until.go); nil for one that is on,
+	// or off until turned on again.
+	OffUntil *time.Time `json:"offUntil,omitempty"`
+	// AccessOnly is a ChatGPT account kept access token only
+	// (codex_access_only.go): blackpie never renews its sign-in, nor signs
+	// Codex in to it.
+	AccessOnly bool `json:"accessOnly,omitempty"`
 
-	// first is the saved Claude account served in the place of Claude
-	// Code's own while it is signed out (claudeStandIn).
+	// first is the saved account served in the place of the agent's own
+	// while it is signed out: Claude's (claudeStandIn), or a Codex one
+	// kept access token only (codexStandIn).
 	first bool
 	// home is the other Codex folder a ChatGPT account is signed in to
 	// in, Codex's own there (codexHomeLogins): not one to switch ~/.codex to.
@@ -102,12 +112,23 @@ type savedLogin struct {
 	// Project is the Google Cloud project a Gemini CLI or Antigravity
 	// account's requests go to, when the user named one (google.go).
 	Project string `json:"project,omitempty"`
+	// AgyUnified is an Antigravity account's unified sign-in as agy keeps
+	// it (agy 1.5.30's track, which the Antigravity app reads), the JSON
+	// as agy stored it: obtained via the local `agy` CLI (agy_cli_signin.go),
+	// captured when blackpie finds agy or the app signed in to the account, or
+	// imported (agy_unified.go). Renewed via `agy usage --json` in an
+	// isolated home and written to agy's unified entry on a switch.
+	AgyUnified string `json:"agyUnified,omitempty"`
 	// Renewed is when blackpie last refreshed a saved account's sign-in (a
 	// Claude one: when Claude Code last refreshed it, or ran on it for the
 	// keep-alive), and Lapsed why the vendor last refused to (logins_on.go,
 	// keepalive.go).
 	Renewed time.Time `json:"renewed,omitzero"`
 	Lapsed  string    `json:"lapsed,omitempty"`
+	// AccessOnly keeps a ChatGPT account access token only: its sign-in
+	// is never refreshed, which would sign out the place it came from
+	// (codex_access_only.go).
+	AccessOnly bool `json:"accessOnly,omitempty"`
 	// Refused is the Claude credential Anthropic refused (its version, in
 	// claude_auth.go): Lapsed holds while the account has that one, and
 	// says nothing of the one it is refreshed or signed in to next.
@@ -120,6 +141,10 @@ type savedLogin struct {
 	// paused it in blackpie (#263): the gateway passes over it while another
 	// of the agent's accounts is on, the agent staying signed in to it.
 	Paused bool `json:"paused,omitempty"`
+	// OffUntil is when an account turned off (On) or paused (Paused) for
+	// a while is used again, RFC 3339 (login_off_until.go). A string, so
+	// one that doesn't read never fails the whole file: it reads as due.
+	OffUntil string `json:"offUntil,omitempty"`
 	// Held is the Claude account Claude Code itself was signed in to when
 	// blackpie last looked: its saved copy is that very sign-in, which
 	// Claude Code's /logout revokes (claudeLoggedOut).
@@ -229,6 +254,15 @@ func sharedLogins() []savedLogin {
 	if settings.AccountDiscoveryOff() {
 		return nil
 	}
+	// an account whose timed stop is over is on again for every reader
+	// at once, before the next write keeps it so (KeepTimedOffWoken)
+	ls, _ := wakeDue(rawLogins(), offClock())
+	return slices.Clip(ls) // an append makes the caller's own
+}
+
+// rawLogins is sharedLogins as the file has it, an account whose timed
+// stop is over still off.
+func rawLogins() []savedLogin {
 	// parsed once until the file changes: a state of the page asks for it
 	// dozens of times (every agent's drift and models), and with the
 	// accounts' credentials in it the file is large — a Save of a profile
@@ -355,8 +389,15 @@ func upsertLogin(ls []savedLogin, l savedLogin) []savedLogin {
 			if l.Lapsed == "" && strings.HasPrefix(ls[i].Refused, revokedPrefix) && sameAuth(l.Auth, ls[i].Auth) && l.Home == ls[i].Home {
 				l.Lapsed, l.Refused = ls[i].Lapsed, ls[i].Refused
 			}
+			// an unchanged Codex token carries an older JWT than what /wham/usage
+			// already wrote back via noteSavedLoginPlan
+			if l.Agent == "codex" && sameAuth(l.Auth, ls[i].Auth) && ls[i].Plan != "" {
+				l.Plan = ls[i].Plan
+			}
 			l.On = l.On || ls[i].On
 			l.Paused = l.Paused || ls[i].Paused
+			// and so does a stop for a while (login_off_until.go)
+			l.OffUntil = cmp.Or(l.OffUntil, ls[i].OffUntil)
 			l.Order = ls[i].Order
 			ls[i] = l
 			return ls
@@ -396,6 +437,7 @@ func dedupeLogins(ls []savedLogin) []savedLogin {
 		}
 		keep.On = previous.On || l.On
 		keep.Paused = previous.Paused || l.Paused
+		keep.OffUntil = cmp.Or(keep.OffUntil, previous.OffUntil, l.OffUntil)
 		keep.First = previous.First || l.First
 		keep.Order = previous.Order
 		if keep.Order == 0 {
@@ -632,9 +674,10 @@ func claudeSignedInUser(plan, statusPlan, status string) (user string, acct map[
 // are served beside the account the agent is signed in to, and there is
 // none.
 func savedButSignedOut() []Exclusion {
+	ls := readLogins()
 	saved := map[string]int{}
 	users := map[string][]string{}
-	for _, l := range readLogins() {
+	for _, l := range ls {
 		saved[l.Agent]++
 		users[l.Agent] = append(users[l.Agent], l.User)
 	}
@@ -647,6 +690,13 @@ func savedButSignedOut() []Exclusion {
 		}
 		if _, ok := liveLogin(a); ok {
 			continue
+		}
+		// Codex signed out, an account kept access token only is served
+		// in its place, the others on behind it (codexStandIn, #6141)
+		if a == "codex" {
+			if _, ok := codexStandIn(ls); ok {
+				continue
+			}
 		}
 		n := "1 account is"
 		if saved[a] > 1 {
@@ -707,9 +757,9 @@ func liveLogin(agent string) (savedLogin, bool) {
 		if signedOut {
 			return savedLogin{}, false
 		}
-		l := savedLogin{Agent: agent, Plan: c.OAuth.SubscriptionType, Auth: b}
+		l := savedLogin{Agent: agent, Plan: firstNonEmpty(plan, c.OAuth.SubscriptionType), Auth: b}
 		var acct map[string]any
-		if l.User, acct = claudeSignedInUser(l.Plan, plan, user); acct != nil {
+		if l.User, acct = claudeSignedInUser(c.OAuth.SubscriptionType, plan, user); acct != nil {
 			l.Profile, _ = json.Marshal(acct)
 		}
 		if l.User == "" {
@@ -752,10 +802,53 @@ func codexLoginIn(home string) (savedLogin, bool) {
 	if user == "" {
 		return savedLogin{}, false
 	}
-	l := savedLogin{Agent: "codex", User: user, Plan: claimString(id, "https://api.openai.com/auth", "chatgpt_plan_type"),
-		Auth: json.RawMessage(bytes.TrimSpace(b))}
+	raw := json.RawMessage(bytes.TrimSpace(b))
+	l := savedLogin{Agent: "codex", User: user, Plan: firstNonEmpty(codexSavedPlan(raw), codexAuthPlan(a)), Auth: raw}
 	l.User = codexLiveName(user, l.Auth)
 	return l, true
+}
+
+// codexAuthPlan reads the ChatGPT plan from a Codex credential's tokens,
+// preferring the freshly refreshed access token over an older ID token.
+func codexAuthPlan(a codexAuth) string {
+	for _, tok := range []string{a.Tokens.AccessToken, a.Tokens.IDToken} {
+		if p := claimString(jwtClaims(tok), "https://api.openai.com/auth", "chatgpt_plan_type"); p != "" {
+			return p
+		}
+	}
+	return ""
+}
+
+// codexSavedPlan returns the plan already learned from /wham/usage when a
+// Codex credential's tokens have not changed since it was saved.
+func codexSavedPlan(auth json.RawMessage) string {
+	for _, l := range readLogins() {
+		if l.Agent == "codex" && sameAuth(l.Auth, auth) && l.Plan != "" {
+			return l.Plan
+		}
+	}
+	return ""
+}
+
+// noteSavedLoginPlan persists a newly observed subscription plan for a saved
+// login when it differs from what logins.json holds.
+func noteSavedLoginPlan(agent, user, plan string) {
+	if agent == "" || user == "" || settings.AccountDiscoveryOff() {
+		return
+	}
+	loginsMu.Lock()
+	defer loginsMu.Unlock()
+	ls := readLogins()
+	changed := false
+	for i := range ls {
+		if ls[i].Agent == agent && strings.EqualFold(ls[i].User, user) && ls[i].Plan != plan {
+			ls[i].Plan = plan
+			changed = true
+		}
+	}
+	if changed {
+		_ = writeLogins(ls)
+	}
 }
 
 // codexOtherHomes are the user's Codex folders but the one blackpie and
@@ -1028,6 +1121,13 @@ func loginsNow(agent string) []Login {
 		// signed-out one too, which the row then says is signed out
 		standIn = claudeListed(ls)
 	}
+	codexFirst := ""
+	if _, ok := active["codex"]; !ok {
+		// the one codexStandInAccount lists the provider on
+		if l, ok := codexStandIn(ls); ok {
+			codexFirst = l.User
+		}
+	}
 	back := map[string]string{}
 	for a, user := range active {
 		// only where blackpie goes back to it (returnsToFirst): a return
@@ -1041,9 +1141,11 @@ func loginsNow(agent string) []Login {
 			continue
 		}
 		using := strings.EqualFold(active[l.Agent], l.User)
-		first := l.Agent == "claude" && strings.EqualFold(standIn, l.User)
+		first := l.Agent == "claude" && strings.EqualFold(standIn, l.User) ||
+			l.Agent == "codex" && strings.EqualFold(codexFirst, l.User)
 		lg := Login{Agent: l.Agent, User: l.User, Plan: l.Plan, Seen: l.Seen, Active: using, On: using || first || l.On,
 			Paused: (using || first) && pausedOwn(ls, l.Agent, l.User), first: first}
+		lg.OffUntil = offUntilOf(l, lg.On && !lg.Paused)
 		if !using && l.Agent == "codex" {
 			lg.home = l.Home
 		}
@@ -1057,6 +1159,13 @@ func loginsNow(agent string) []Login {
 		if !using {
 			if l.Agent != "claude" {
 				lg.Lapsed = l.Lapsed
+			}
+			if l.Agent == "codex" && l.AccessOnly {
+				lg.AccessOnly = true
+				// run out with no request to say so yet: passed over now
+				if lg.Lapsed == "" && accessOnlyExpired(l.Auth, time.Now()) {
+					lg.Lapsed = accessOnlyLapse(l.User)
+				}
 			}
 			lg.Returns = l.On && strings.EqualFold(back[l.Agent], l.User)
 		}
@@ -1266,6 +1375,9 @@ func switchSavedLogin(agent, user string) (from string, _ error) {
 	if agent == "claude" && claudeSetupToken(target.Auth) != "" {
 		return "", fmt.Errorf(errClaudeTokenSwitch, target.User)
 	}
+	if agent == "codex" && target.AccessOnly {
+		return "", fmt.Errorf(errCodexAccessOnlySwitch, target.User)
+	}
 	if agent == "claude" {
 		// as Claude Code keeps it, if it has run on the account beside the
 		// one it is signed in to; never one that can't be used, which
@@ -1312,7 +1424,7 @@ func switchSavedLogin(agent, user string) (from string, _ error) {
 		ls = upsertLogin(ls, live)
 		for i := range ls {
 			if ls[i].Agent == agent && strings.EqualFold(ls[i].User, live.User) {
-				ls[i].On, ls[i].Paused = want.On, false
+				ls[i].On, ls[i].Paused, ls[i].OffUntil = want.On, false, want.OffUntil
 			}
 		}
 		if err := writeLogins(ls); err != nil {
@@ -1468,7 +1580,7 @@ func nextOnForget(agent, user string) string {
 
 // switchable is an account an agent can be signed in to: not a ChatGPT account Codex
 // keeps in another folder (codexHeldIn).
-func switchable(l Login) bool { return l.home == "" }
+func switchable(l Login) bool { return !l.Token && !l.AccessOnly && l.home == "" }
 
 func forgetLogin(agent, user string) (signedOut bool, err error) {
 	loginsMu.Lock()

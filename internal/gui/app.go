@@ -4,14 +4,14 @@ package gui
 
 import (
 	"crypto/sha256"
-	"embed"
+	_ "embed"
 	"encoding/hex"
-	"io/fs"
 	"log"
 	"net/http"
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -36,12 +36,6 @@ import (
 
 //go:embed tray.png
 var trayIcon []byte // black glyph, tinted by the macOS menu bar
-
-// trayFlap is the bird beating its wing and flicking its tail, played on
-// the tray icon when it is clicked (build/icon/gen.go tray-flap).
-//
-//go:embed trayflap/*.png
-var trayFlap embed.FS
 
 // winTrayIcon is the tile for Windows' tray, at each size it asks for
 // (build/icon/gen.go win-ico): filling its square as the icons beside it
@@ -77,9 +71,6 @@ type host struct {
 	panel *application.WebviewWindow
 	main  *application.WebviewWindow
 	tray  *application.SystemTray
-	// flapping is set while the tray bird plays its flap, so a second
-	// click in it doesn't start another over it
-	flapping atomic.Bool
 
 	panelHeight int          // the panel's, in points
 	panelPage   int          // what its page last asked for, in CSS pixels
@@ -144,6 +135,16 @@ func (h *host) ShowMain(view string) {
 // MainShown says whether the window is up.
 func (h *host) MainShown() bool { return application.InvokeSyncWithResult(h.mainShown) }
 
+// mainUp says whether the window is up and whether it is minimised, read
+// together on the main thread.
+func (h *host) mainUp() (up, minimised bool) {
+	application.InvokeSync(func() {
+		up = h.mainShown()
+		minimised = up && h.main.IsMinimised()
+	})
+	return up, minimised
+}
+
 // Import opens the window on an import link, for the user to confirm.
 func (h *host) Import(link string) {
 	id := stash(link)
@@ -182,8 +183,9 @@ func (h *host) OpenURL(url string) error {
 	}
 	return err
 }
-func (h *host) OpenFolder(path string) error { return openFolder(h.app, path) }
-func (h *host) Copy(text string) bool        { return copyText(h.app, text) }
+func (h *host) OpenFolder(path string) error   { return openFolder(h.app, path) }
+func (h *host) RevealFolder(path string) error { return revealFolder(h.app, path) }
+func (h *host) Copy(text string) bool          { return copyText(h.app, text) }
 func (h *host) ChooseFolder(title string) (string, error) {
 	d := h.app.Dialog.OpenFile().CanChooseDirectories(true).CanChooseFiles(false).CanCreateDirectories(true).SetTitle(title)
 	if w := application.InvokeSyncWithResult(func() *application.WebviewWindow { return h.main }); w != nil {
@@ -298,15 +300,21 @@ func (h *host) zoomWindows() {
 // a folder a portable blackpie must not leave behind (#508). Installed, it
 // stays there, so what the pages kept isn't lost. The browser arguments
 // the user set in WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS, which Wails' loader
-// blanks before WebView2 can read them, are merged into Wails' own (#2753).
+// blanks before WebView2 can read them, are merged into Wails' own (#2753),
+// after blackpie's own (sharedFrameProcess).
+// Display changes are read with a callback made once (screens_windows.go).
+// Chromium's occlusion tracking is off (occlusionOff).
 func windowsOptions() application.WindowsOptions {
 	disabled, enabled, other := webView2Args(webview2env.Args)
+	disabled = sharedFrameProcess(disabled, enabled)
+	disabled = occlusionOff(disabled, enabled)
 	return application.WindowsOptions{
 		DisableQuitOnLastWindowClosed: true,
 		WebviewUserDataPath:           appdir.WebView(),
 		DisabledFeatures:              disabled,
 		EnabledFeatures:               enabled,
 		AdditionalBrowserArgs:         other,
+		WndProcInterceptor:            appWndProc,
 	}
 }
 
@@ -343,8 +351,9 @@ func Run(version string, showMain bool, link string) error {
 	}
 	// a restart blackpie made by itself: back as it was, taking no focus
 	// (quiet_restart.go)
-	quiet := takeQuietRestart()
+	quiet, minimised := takeQuietRestart()
 	quietShow.Store(quiet && showMain)
+	quietMinimised.Store(quiet && showMain && minimised)
 	// before the first webview, which opens WebKit's data where programName says
 	keepWebData()
 	go func() {
@@ -387,6 +396,7 @@ func Run(version string, showMain bool, link string) error {
 	// a quiet start joins the Dock once started (below): Wails activates
 	// an app that starts in it
 	policy := dockPolicy(settings.Load().Dock && !quiet)
+	webView2Prepare()
 	h.app = application.New(application.Options{
 		// Windows and Linux start a new process for a blackpie:// link (or a
 		// second launch); it hands its arguments to the running one and quits.
@@ -411,6 +421,8 @@ func Run(version string, showMain bool, link string) error {
 		// leaves both to it: the failover goes on through the new one, and
 		// so do the threads.
 		OnShutdown: func() {
+			unhookNoActivate()
+			stopServing()
 			proc.EndProbes()
 			if handedOver.Load() {
 				return
@@ -440,7 +452,7 @@ func Run(version string, showMain bool, link string) error {
 			}
 		},
 		// Wails exits on some webview errors; say why before it does.
-		ErrorHandler: func(err error) { log.Println("blackpie:", err) },
+		ErrorHandler: func(err error) { webView2Failed(h.app, err) },
 	})
 	// Windows without the WebView2 runtime can make no window: Wails would
 	// exit on the first, with nothing on screen to say why (#1806). The
@@ -468,9 +480,8 @@ func Run(version string, showMain bool, link string) error {
 	watchHide()
 	// The Dock icon opens the window, or goes to it where it is open. Wails
 	// would show every hidden window on it, the panel too, so the hook
-	// answers first and stops it. The icon flaps as the header logo does.
+	// answers first and stops it.
 	h.app.Event.RegisterApplicationEventHook(events.Mac.ApplicationShouldHandleReopen, func(e *application.ApplicationEvent) {
-		go dockFlap()
 		application.InvokeSync(h.reopenMain)
 		e.Cancel()
 	})
@@ -519,9 +530,11 @@ func Run(version string, showMain bool, link string) error {
 		})
 	}
 	updates.onWait = func() { application.InvokeSync(relabel) }
-	// Settings' AutoRestart: the window comes back only if it was up (#2096)
+	// Settings' AutoRestart: the window comes back only if it was up
+	// (#2096), and minimised if it was (#3495)
 	updates.autoRestart = func() bool {
-		if restartInto(false, h.MainShown(), "", true) {
+		up, minimised := h.mainUp()
+		if restartInto(false, up, "", true, minimised) {
 			leave(h.app.Quit)
 			return true
 		}
@@ -604,9 +617,6 @@ func Run(version string, showMain bool, link string) error {
 		if runtime.GOOS == "linux" && menuOpening() {
 			return // a right-click opening the menu, not a click (#1430)
 		}
-		if runtime.GOOS == "darwin" {
-			go h.flap()
-		}
 		if settings.Load().Tray == "window" {
 			h.ShowMain("")
 			return
@@ -623,6 +633,7 @@ func Run(version string, showMain bool, link string) error {
 	markReady := func() { h.readyOnce.Do(func() { close(h.ready) }) }
 	if runtime.GOOS == "windows" {
 		h.main.OnWindowEvent(events.Windows.WebViewNavigationCompleted, func(*application.WindowEvent) { markReady() })
+		h.mendOnWake()
 	} else {
 		h.app.Event.OnApplicationEvent(events.Common.ApplicationStarted, func(*application.ApplicationEvent) {
 			plainTitlebar(h.main) // Linux: the page's header is the title bar; the Mac: a plain one's corners
@@ -638,7 +649,11 @@ func Run(version string, showMain bool, link string) error {
 		h.whenReady(h.applyZoom)
 	}
 	if showMain {
-		h.whenReady(func() { h.ShowMain(argView(OpenView)) })
+		view := argView(OpenView)
+		if OpenUninstall {
+			view = uninstallView
+		}
+		h.whenReady(func() { h.ShowMain(view) })
 	} else if quiet && settings.Load().Dock {
 		// kept out of the Dock to start (Mac options above), it joins
 		// now without coming to the front
@@ -669,6 +684,7 @@ func Run(version string, showMain bool, link string) error {
 	if ownPage {
 		startAppPage(h, gw)
 	}
+	defer unhookNoActivate()
 	return h.app.Run()
 }
 
@@ -688,9 +704,8 @@ func singleInstance(h *host) *application.SingleInstanceOptions {
 	if runtime.GOOS == "darwin" || !sessionBus() {
 		return nil
 	}
-	sum := sha256.Sum256([]byte(settings.Dir()))
 	return &application.SingleInstanceOptions{
-		UniqueID: "ai.useblackpie.app.i" + hex.EncodeToString(sum[:6]),
+		UniqueID: instanceID(),
 		OnSecondInstanceLaunch: func(d application.SecondInstanceData) {
 			args := d.Args
 			if len(args) > 0 {
@@ -702,6 +717,8 @@ func singleInstance(h *host) *application.SingleInstanceOptions {
 			case len(args) == 1 && args[0] == "tray":
 			case len(args) == 1 && args[0] == "panel":
 				h.whenReady(func() { application.InvokeAsync(h.togglePanel) })
+			case slices.Equal(args, shortcut.UninstallArgs):
+				h.whenReady(func() { h.ShowMain(uninstallView) })
 			case len(args) == 2 && (args[0] == "gui" || args[0] == "app"):
 				h.whenReady(func() { h.ShowMain(argView(args[1])) })
 			default:
@@ -711,31 +728,10 @@ func singleInstance(h *host) *application.SingleInstanceOptions {
 	}
 }
 
-// flap plays trayFlap on the tray icon, a frame every 30ms as they were
-// drawn — the .9s of the header logo's flap — and ends on the still bird.
-func (h *host) flap() {
-	if !h.flapping.CompareAndSwap(false, true) {
-		return
-	}
-	defer h.flapping.Store(false)
-	names, _ := fs.Glob(trayFlap, "trayflap/*.png")
-	for _, n := range names {
-		b, err := trayFlap.ReadFile(n)
-		if err != nil {
-			break
-		}
-		h.setBird(b)
-		time.Sleep(30 * time.Millisecond)
-	}
-	h.setBird(trayIcon)
-}
-
-// setBird sets a frame of the bird: in the menu bar's image while it shows
-// the usage cards (trayImageFrame), else as the tray's icon.
-func (h *host) setBird(b []byte) {
-	if !trayImageFrame(b) {
-		h.tray.SetTemplateIcon(b)
-	}
+// instanceID is the single instance's id, the config dir's.
+func instanceID() string {
+	sum := sha256.Sum256([]byte(settings.Dir()))
+	return "ai.useblackpie.app.i" + hex.EncodeToString(sum[:6])
 }
 
 // panelOptions: the tray panel's window, frameless and (but on Linux)
@@ -806,6 +802,14 @@ func panelOptions(goos, theme string) application.WebviewWindowOptions {
 // does; a second `blackpie panel` toggles it in the running one. Omarchy's bar
 // icon runs it (see omarchy.AddWidget).
 var OpenPanel bool
+
+// OpenUninstall opens the window on Settings › Uninstall blackpie, asking
+// (Windows' Installed apps, shortcut.UninstallArgs).
+var OpenUninstall bool
+
+// uninstallView is Settings' About part with Uninstall blackpie's question
+// open (uninstallBlackpie in app.js).
+const uninstallView = "settings&tab=about&uninstall=1"
 
 // OpenView is the tab the window opens on, as `blackpie gui settings` asks:
 // a restart to update comes back where it was asked for.

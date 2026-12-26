@@ -134,6 +134,9 @@ type Drift struct {
 	// Kind says what is off:
 	//   "unwired"  the model is blackpie's but the config no longer sends it
 	//              through blackpie (Check);
+	//   "outside"  the config is right, but something beyond it that
+	//              setting it again doesn't change takes the agent's
+	//              requests elsewhere (Outside);
 	//   "replaced" a blackpie model blackpie set was replaced by the agent's own;
 	//   "bypassed" the config is right, yet the agent was used since and
 	//              nothing of it reached the gateway — it runs on an old
@@ -194,6 +197,11 @@ func (a *Agent) Drift() *Drift {
 	if a.Check != nil {
 		if d := a.Check(); d != "" {
 			return &Drift{Kind: "unwired", Field: on.Key, Now: vals[on.Key], Want: vals[on.Key], Detail: d}
+		}
+	}
+	if a.Outside != nil {
+		if d := a.Outside(); d != "" {
+			return &Drift{Kind: "outside", Field: on.Key, Now: vals[on.Key], Want: vals[on.Key], Detail: d}
 		}
 	}
 	rec := appliedOf(a.ID)
@@ -900,6 +908,21 @@ func (a *Agent) Disconnect() (err error) {
 	b, _ := json.Marshal(back)
 	stash(map[string]string{a.ID + ".reconnect": string(b)})
 	a.forgetSetUp()
+	return nil
+}
+
+// Leave is the user's own Disconnect: the Agents page's, the CLI's and
+// blackpie's uninstall. After Disconnect, what blackpie made for the agent
+// outside its config goes too (Left), as it no longer runs on blackpie
+// (Armitage on Discord: Claude Blackpie stayed in Spotlight). A pause or a
+// quit calls Disconnect alone, as it connects the agent again after.
+func (a *Agent) Leave() error {
+	if err := a.Disconnect(); err != nil {
+		return err
+	}
+	if a.Left != nil {
+		return a.Left()
+	}
 	return nil
 }
 

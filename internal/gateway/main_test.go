@@ -9,6 +9,7 @@ import (
 
 	"github.com/hmjz100/blackpie/internal/agentenv"
 	"github.com/hmjz100/blackpie/internal/budget"
+	"github.com/hmjz100/blackpie/internal/coderun"
 	"github.com/hmjz100/blackpie/internal/gwbudget"
 	"github.com/hmjz100/blackpie/internal/gwmw"
 	"github.com/hmjz100/blackpie/internal/gwtool"
@@ -24,6 +25,10 @@ import (
 const standInsEnv = "BLACKPIE_GATEWAY_TEST_STAND_INS"
 
 func TestMain(m *testing.M) {
+	if coderun.Helping() {
+		// a browser run script: the test binary is the helper
+		os.Exit(coderun.Main())
+	}
 	serveRotation()
 	groupsServed = provider.ServeGroups()
 	serveMiddleware()
@@ -84,6 +89,9 @@ func isolatedTests(m *testing.M) (int, error) {
 	// The fakes of ChatGPT's backend read turns plain; codex_zstd_test's
 	// send them zstd, as the real one is sent.
 	provider.CodexZstdForTests(false)
+	// So do the fakes of OpenCode's gateway; opencode_gzip_test's get
+	// bodies gzipped, as OpenCode 2.4.3 and later send them.
+	provider.OpenCodeGzipForTests(false)
 	// and speak HTTP: codex_socket_test's fakes speak the WebSocket
 	codexSocketOff.Store(true)
 	// Finding an inert CLI also prevents discovery from falling back to

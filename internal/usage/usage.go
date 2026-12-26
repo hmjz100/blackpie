@@ -194,6 +194,45 @@ type Record struct {
 	// index tells HandedOn from such a record's route (handedOn).
 	Tries    int  `json:"tries,omitempty"`
 	HandedOn bool `json:"handed_on,omitempty"`
+	// UpBytes is how many bytes of this call's request actually went up to
+	// the vendor on the wire, its tries summed: the plain body where it
+	// goes as read, less where it went compressed (zstd to a ChatGPT
+	// backend, provider.CodexCompressed). A try gone over a connection
+	// that then failed still counts, as a connection's own counter would,
+	// and so does a single ask's second request (RetryOneAuth …). A
+	// record from before it was kept has none (#4456).
+	UpBytes int `json:"up_bytes,omitempty"`
+	// PlainBytes is the request's last try as it went into that ask,
+	// before compression, what UpBytes would have been without one: beside
+	// it, a compressed turn's discount and a retried request's re-sends
+	// both read off the row. None when no try went out.
+	PlainBytes int `json:"plain_bytes,omitempty"`
+	// DownBytes is how many bytes of the vendor's replies to this call's
+	// tries blackpie read, tries summed as UpBytes is: a reply's body as it
+	// came, after the HTTP client undid a gzip the vendor sent it in, so
+	// more than the wire's for a gzipped reply. A record from before it was
+	// kept has none.
+	DownBytes int `json:"down_bytes,omitempty"`
+	// ImageFilesSaved is how many fewer bytes went up because DeepSeek's
+	// image files named the request's inline images by file id (#5407):
+	// the inline base64 its tries left out, less the images this request
+	// uploaded for it. Below 0 when an upload cost more than it saved this
+	// time. None where no image went by file.
+	ImageFilesSaved int `json:"image_files_saved,omitempty"`
+	// ImageFiles is how many of the request's inline images went by file
+	// instead, the most of any one try (a retry sends the same ones again):
+	// what ImageFilesSaved was saved on (matrix0487 on Discord). None in a
+	// row from before it was kept.
+	ImageFiles int `json:"image_files,omitempty"`
+	// UpParts is what UpBytes was made of, where the body was read to
+	// know (UpParts); nil where it wasn't: a socket's delta, a request
+	// whose images went by file, a row from before it was kept
+	// (theforeveriris on X: 8.6 GB up from plain-text projects).
+	UpParts *UpParts `json:"up_parts,omitempty"`
+	// Socket says the request went over the Responses WebSocket, its
+	// last try (provider.Socket, matrix0487 on Discord): UpBytes is then
+	// what the socket was sent, a delta on a kept socket.
+	Socket bool `json:"ws,omitempty"`
 	// Kind is what the agent made the call for when it isn't a turn of
 	// the conversation: a Codex subagent's (review, compact, guardian…)
 	Kind string `json:"kind,omitempty"`
@@ -279,6 +318,7 @@ func Append(r Record) {
 		observeLedger(r)
 	}
 	defer codexUsedNew(r)
+	defer providerSpentNew(r)
 	b, err := json.Marshal(r)
 	if err != nil {
 		return
@@ -372,12 +412,13 @@ func Load(since time.Time) []Record {
 	defer f.Close()
 	var out []Record
 	reader := bufio.NewReaderSize(f, 64<<10)
+	var r Record // one for every line, as readLogSnapshot's
 	for {
 		b, err := reader.ReadBytes('\n')
 		if err != nil {
 			break
 		} // an unfinished line is left for the next read
-		var r Record
+		r = Record{}
 		if json.Unmarshal(b, &r) == nil && !r.IsProbe() && (since.IsZero() || !r.Time.Before(since)) {
 			out = append(out, r)
 		}
@@ -388,6 +429,7 @@ func Load(since time.Time) []Record {
 // Known is an agent as its requests name it.
 type Known struct {
 	ID    string
+	Name  string
 	Names []string // its id and aliases, which a record may already carry
 	UA    []string // what its User-Agent begins with
 }
@@ -424,6 +466,18 @@ func knownAgents() []Known {
 // rather than the product name of some other client (Python-urllib).
 func IsAgent(id string) bool {
 	return slices.ContainsFunc(knownAgents(), func(k Known) bool { return k.ID == id || slices.Contains(k.Names, id) })
+}
+
+// AgentName is the name people know the agent id by (Claude Code for
+// claude), its own plugin's for an agent a plugin adds; the id itself for
+// one blackpie doesn't know, or knows by no other name.
+func AgentName(id string) string {
+	for _, k := range knownAgents() {
+		if k.ID == id && k.Name != "" {
+			return k.Name
+		}
+	}
+	return id
 }
 
 // libraries are the product names of HTTP libraries, runtimes and API
@@ -558,6 +612,152 @@ type Totals struct {
 	FloorOut int   `json:"floor_out,omitempty"`
 	FloorMs  int64 `json:"floor_ms,omitempty"`
 	FloorN   int   `json:"floor_n,omitempty"`
+	// UpBytes, DownBytes and ImageFilesSaved are the rows' own summed
+	// (Record.UpBytes …): what went up to the vendors and came back, of
+	// the rows that kept it; none when no row did
+	UpBytes         int64 `json:"up_bytes,omitempty"`
+	DownBytes       int64 `json:"down_bytes,omitempty"`
+	ImageFilesSaved int64 `json:"image_files_saved,omitempty"`
+	// UpCalls is how many rows sent any bytes up, what UpBytes is spread
+	// over; UpMeasured the bytes of those whose parts were read
+	// (Record.UpParts), and UpSystem, UpTools and UpImages those parts
+	// summed: the conversation is UpMeasured less the three
+	UpCalls    int   `json:"up_calls,omitempty"`
+	UpMeasured int64 `json:"up_measured,omitempty"`
+	UpSystem   int64 `json:"up_system,omitempty"`
+	UpTools    int64 `json:"up_tools,omitempty"`
+	UpImages   int64 `json:"up_images,omitempty"`
+}
+
+// UpParts is a request's bytes up by what they were: the agent's own
+// prompt and instructions (system prompt, skills, memory), the tools'
+// definitions, and the images and documents it sent inline, each scaled
+// to the bytes that went up (Record.UpBytes). The rest is the
+// conversation: the messages, the tool calls and their results, which an
+// agent sends again whole on every request.
+type UpParts struct {
+	System int `json:"system,omitempty"`
+	Tools  int `json:"tools,omitempty"`
+	Images int `json:"images,omitempty"`
+}
+
+// addBytes adds r's bytes on the wire (Totals.UpBytes …).
+func (t *Totals) addBytes(r *Record) {
+	t.UpBytes += int64(r.UpBytes)
+	t.DownBytes += int64(r.DownBytes)
+	t.ImageFilesSaved += int64(r.ImageFilesSaved)
+	if r.UpBytes > 0 {
+		t.UpCalls++
+		if u := r.UpParts; u != nil {
+			t.UpMeasured += int64(r.UpBytes)
+			t.UpSystem += int64(u.System)
+			t.UpTools += int64(u.Tools)
+			t.UpImages += int64(u.Images)
+		}
+	}
+}
+
+// plusBytes adds what addBytes counted of another sum.
+func (t *Totals) plusBytes(d *Totals) {
+	t.UpBytes += d.UpBytes
+	t.DownBytes += d.DownBytes
+	t.ImageFilesSaved += d.ImageFilesSaved
+	t.UpCalls += d.UpCalls
+	t.UpMeasured += d.UpMeasured
+	t.UpSystem += d.UpSystem
+	t.UpTools += d.UpTools
+	t.UpImages += d.UpImages
+}
+
+// OverviewMetrics holds extra summary-only diagnostics (cache savings and
+// P50/P95 TTFT from a fixed log-spaced histogram) kept off Totals so Ledger /
+// packedRow stay strictly additive and compact.
+type OverviewMetrics struct {
+	CacheSaved float64 `json:"cache_saved,omitempty"`
+	TTFTP50    int64   `json:"ttft_p50_ms,omitempty"`
+	TTFTP95    int64   `json:"ttft_p95_ms,omitempty"`
+	ttftHist   [16]uint32
+}
+
+var ttftBounds = [15]int64{100, 200, 350, 500, 750, 1000, 1400, 2000, 2800, 4000, 6000, 9000, 14000, 22000, 35000}
+
+func (m *OverviewMetrics) addOverview(r Record, price *catalog.Price) {
+	if !r.Failed() && r.TTFT > 0 {
+		m.addTTFTBin(r.TTFT)
+	}
+	if price != nil && r.CacheRead > 0 && r.OwnCost == nil && r.Input+r.Output > 0 {
+		f := price.In(r.Time).At(r.Input + r.CacheRead + r.CacheWrite)
+		if diff := f.Input - f.CacheRead; diff > 0 {
+			m.CacheSaved += float64(r.CacheRead) * diff / 1e6
+		}
+	}
+}
+
+func (m *OverviewMetrics) addTTFTBin(ms int64) {
+	if ms <= 0 {
+		return
+	}
+	for i, hi := range ttftBounds {
+		if ms <= hi {
+			m.ttftHist[i]++
+			return
+		}
+	}
+	m.ttftHist[15]++
+}
+
+func (m *OverviewMetrics) ttftPercentile(q float64) int64 {
+	var total uint64
+	for _, c := range m.ttftHist {
+		total += uint64(c)
+	}
+	if total == 0 {
+		return 0
+	}
+	want := max(uint64(1), uint64(math.Ceil(float64(total)*q)))
+	var seen uint64
+	var lo int64
+	for i, c := range m.ttftHist {
+		if c == 0 {
+			if i < len(ttftBounds) {
+				lo = ttftBounds[i]
+			}
+			continue
+		}
+		next := seen + uint64(c)
+		if next >= want {
+			if i >= len(ttftBounds) {
+				return ttftBounds[len(ttftBounds)-1]
+			}
+			hi := ttftBounds[i]
+			frac := float64(want-seen) / float64(c)
+			return lo + int64(math.Round(float64(hi-lo)*frac))
+		}
+		seen = next
+		if i < len(ttftBounds) {
+			lo = ttftBounds[i]
+		}
+	}
+	return ttftBounds[len(ttftBounds)-1]
+}
+
+// finalizePercentiles populates TTFTP50 and TTFTP95 from the accumulated
+// histogram without mutating any cached prefix counts.
+func (m *OverviewMetrics) finalizePercentiles() {
+	m.TTFTP50 = m.ttftPercentile(0.50)
+	m.TTFTP95 = m.ttftPercentile(0.95)
+}
+
+// plusOverview merges another OverviewMetrics into m and recomputes percentiles.
+func (m *OverviewMetrics) plusOverview(o *OverviewMetrics) {
+	if o == nil {
+		return
+	}
+	m.CacheSaved += o.CacheSaved
+	for i := range m.ttftHist {
+		m.ttftHist[i] += o.ttftHist[i]
+	}
+	m.finalizePercentiles()
 }
 
 // Tokens is what went in and out, excluding cache traffic.
@@ -790,6 +990,7 @@ func (t *Totals) addFrom(row Row, price *catalog.Price) {
 	t.CacheWrite1h += r.CacheWrite1h
 	t.countCache(r)
 	t.Reasoning += r.Reasoning
+	t.addBytes(&r)
 	if r.TTFT > 0 && !r.Failed() {
 		t.Timed++
 		t.TTFT += r.TTFT
@@ -864,6 +1065,7 @@ type Group struct {
 	// Agent is the agent a session is of (sessions only).
 	Agent string `json:"agent,omitempty"`
 	Totals
+	OverviewMetrics
 	// Own is the share of these calls blackpie made by itself (Record.ByBlackpie):
 	// a routing classifier's, a web search's or an image description's,
 	// counted in Totals too, since they went to the same key or account
@@ -942,6 +1144,7 @@ type Summary struct {
 	Period Period    `json:"period"`
 	Since  time.Time `json:"since"`
 	Totals
+	OverviewMetrics
 	Bucket       string  `json:"bucket"` // hour | day | week
 	Series       []Point `json:"series"`
 	Agents       []Group `json:"agents"`
@@ -1121,8 +1324,9 @@ func LastSeen(agent string) time.Time {
 	}
 	sc := bufio.NewScanner(f)
 	sc.Buffer(make([]byte, 64<<10), 1<<20)
+	var r Record // one for every line, as readLogSnapshot's
 	for sc.Scan() {
-		var r Record
+		r = Record{}
 		if json.Unmarshal(sc.Bytes(), &r) == nil && r.Agent == agent && r.Via == "" && !r.IsProbe() && r.Time.After(last) {
 			last = r.Time
 		}

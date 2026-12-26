@@ -418,7 +418,8 @@ func TestShimFallsBackToPrint(t *testing.T) {
 			home := filepath.Dir(os.Getenv("BLACKPIE_TUI_TEST_CFG"))
 			m, _ := filepath.Glob(filepath.Join(home, "*", "*", "blackpie", "claude-tui-broken"))
 			m2, _ := filepath.Glob(filepath.Join(home, "*", "blackpie", "claude-tui-broken"))
-			if got := len(m)+len(m2) > 0; got != c.broken {
+			m3, _ := filepath.Glob(filepath.Join(home, "*", "*", "blackpie", "cache", "claude-tui-broken"))
+			if got := len(m)+len(m2)+len(m3) > 0; got != c.broken {
 				t.Fatalf("marked broken: %v, want %v", got, c.broken)
 			}
 		})

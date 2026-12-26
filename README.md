@@ -309,6 +309,6 @@ export DO_NOT_TRACK=1
 
 ## 许可证
 
-[MIT](LICENSE)
+Released under the [MIT License](LICENSE).
 
 基于 [yetone/magpie](https://github.com/yetone/magpie) 与 [lingqiqi5211/moepie](https://github.com/lingqiqi5211/moepie) 修改并维护。

@@ -170,6 +170,30 @@ Sessions is not cleared. Verification: `TestClearedUsageLeavesThePages`,
 `TestClearUsageKeepsOneMarkAModel`, `TestUsageClearRoute`,
 `usage-clear.test.cjs`.
 
+A router model's calls are counted in the Models list by the model the
+router picked (shisheng00 on X: Fireworks Nexus's `auto` was one row
+whichever model answered). `usage.Picked` (picked.go) says a call's
+`Served` is the router's pick when its model is a router (bare `auto`,
+`default` or `free`, as catalog's `routerIDs`: Nexus's auto, OpenRouter's
+`openrouter/auto`, Copilot's and Cursor's auto) or another blackpie's
+`group/` or `auto/` id, and the reply named a model that isn't the router.
+The overview (`summaryCounts.add`) and a page's own summary (`direct`)
+key such a group `provider/router → picked`, with Model the picked one;
+`Group.Asked` reads the router back from it, and usageapi names the row
+`auto → <model>` with the router in `asked`. A call whose reply named no
+model stays the router's row, and a model asked by its own name and
+answered under another (a swap, a dated name) stays under the one asked.
+The row's Set price… and Clear usage… act on the router, which its calls
+were made and are priced under. `/api/model-speeds` sums the picks back
+into the router's ref, the one an agent's picker offers. Only the summary
+changes: picked.go is in neither `rowSource` nor `logSource`, so no row or
+log cache is made again. The Requests page still splits and filters by
+the model asked (its keys are rows' code); its search finds the served
+name, and a request's detail shows it. Verification:
+`TestModelsCountARoutersCallsByTheModelItPicked`, `TestPicked`,
+`TestGroupAskedIsTheRouter`, `TestDirectCountsARoutersCallsByTheModelItPicked`,
+`TestModelsNameTheRouterAndTheModelItPicked`,
+`TestModelSpeedsSumARoutersPicks`, `usage-picked-model.test.cjs`.
 Claude Desktop gateway rows can have a local name even without a CLI
 transcript (#1675). [`DesktopTitles`](../../internal/sessions/desktop_titles.go)
 reads `claude-code-sessions/*/*/local_*.json` and
@@ -298,6 +322,13 @@ covers them), and `sessions/manage` carries the same as `reads`. While
 `asked` is false the Sessions page shows the consent (`consentCard` in
 the sessions plugin): each agent found with a switch, off; Allow selected
 saves `all: false` with each agent picked or not, Allow all `all: true`.
+A choice with `all` false reads no agent it doesn't name, so an agent
+found here that it never named is `new` in `found`, and the page asks
+about those once (`laterCard`): Show their sessions sends each `true`,
+Keep off `false`, and an agent named either way isn't asked about again
+(the Antigravity app installed beside agy: baysonfox on X;
+`TestSessionReadsNewAgent`, `TestSessionReadsNewOnlyWhenNamed`,
+`sessions-reads.test.cjs`).
 Settings › Privacy, *Agents' session history* (`renderSessionReads` in
 the sessions plugin's `settings.js`), has *Agents found later* (`all`, sent with each listed agent
 at the value its row shows) and a row per agent.
@@ -401,6 +432,22 @@ when turns or a part's end weren't kept). A blackpie that others reach as a
 remote blackpie has no file of their agents' sessions, so this is the only way
 it can export them. Verification: `TestGatewaySessionExportsMarkdown`.
 
+A transcript holds the first `transcriptMax` (400,000) characters of its
+parts, thinking and tool output included, and says `cut` when there was
+more. The sheet then ends in "Show the rest": it asks
+`GET /api/sessions/transcript?…&after=<n>` (`TranscriptAfter`,
+`SubagentTranscriptAfter`; n is `from` plus the parts it holds), adds what
+comes back and draws the turns again, until a read is not cut. Before, the
+sheet stopped at the cut with a muted line and no way on, so a long
+session's last turns couldn't be seen (usrname1833 on Discord). A gateway
+session's cut is turns the gateway didn't keep, with nothing after to
+read: it keeps the line and gets no button. `SessionText` (`blackpie sessions
+show`, the sessions MCP's `read_session`) reads from `from` the same way;
+it used to read the cut start again, so its "go on from" past the cut never
+reached the end. The Markdown export reads the whole file and was never
+cut. Verification: `TestTranscriptAfterReadsTheRest`,
+`TestSessionTextReadsPastTheCut`; browser `sessions-talk-rest.test.cjs`.
+
 A gateway session without a saved Desktop name is titled by what it was
 first asked (YOU on Discord), not its `ses_…` id: `sessions.GatewayTitle` reads the first 8 complete turns of
 the oldest recorded file of it in the 7 days kept, takes the first user text
@@ -454,6 +501,64 @@ Verification: `TestSearchSession*` (`TestSearchSessionReadsOnlyLinesWithTheWords
 for the line filter), `TestContainsFold`, `TestMayHoldSkipsAFileWithoutTheWords`,
 `TestGatewayTitleAndSearch`, `TestSessionsSearch*`; browser
 `sessions-search.test.cjs`.
+
+### What was said in every agent's sessions
+
+The same search over every agent at once (cryingLiu on X) can't read the
+files each query: this computer's Claude Code history alone is 29 GB in
+7,390 files. `sessions.SearchSaid` asks an index of the words said in them,
+`said-v1.db` beside `sessions.json`: an SQLite FTS5 table with no text kept,
+only which words are in which session (`content=''`, `detail='none'`; the
+user's and the model's text, about 1% of the bytes). It is made the first
+time a search asks, in the background, the newest sessions first, from the
+sessions `sessions.json` already lists (`saidSessions`), and brought up to
+date by the next search more than 10 s on (`saidStale`): a Claude Code or
+Codex file that grew is read from where the last read ended (`upto`, at a
+line's end), any other session again whole when its files changed, and a
+session gone or rewritten is dropped. A search waits for that at most 2 s
+(`saidWait`) and is otherwise answered from what is indexed, saying
+`indexed` of `total`; while the first listing of the sessions is still
+running (about 50 s over a 29 GB Claude Code and 60 GB Codex history with
+a cold `sessions.json`) it says `listing` instead, so neither the page nor
+the MCP server reads an empty first answer as "no session says it". Words are letter-or-digit runs matched by their start
+(`auth` finds `authentication`); Chinese, Japanese and Korean go as each
+two characters side by side (`saidWords`, `saidTerms`). The index only says
+which sessions are worth reading: those are read newest first with
+`SearchSession` for the hit and the words round it, to `limit` hits.
+An agent blackpie may not read (`Reads`, Settings › Sessions and gateway
+mode) is left out of every answer at once and out of the index on its next
+update; turning gateway mode on or off closes the index (`Reset` →
+`ForgetSaid`, which stops a refresh running at the next session).
+
+- `GET /api/sessions/said?q=&agent=&limit=` is the Sessions page's: under
+  the agent's own list, the sessions of other agents that said the words
+  (Other agents), asked again every 3 s while the index is still reading.
+  The page asks nothing in gateway mode.
+- `GET /api/sessions/transcript?…&find=` reads the conversation from a few
+  messages before the first part that says the words (`TranscriptAt`,
+  `transcriptLead`), with `from` the parts left out. A hit, in the agent's
+  list or another's, opens the conversation sheet there: the part is ringed
+  (`sess-found`), its words marked with the CSS Custom Highlight API where
+  the browser has it, and the sheet, never the page, scrolled to it once.
+- The `blackpie-sessions` MCP server (`SessionsMCPPath`,
+  `/mcp/blackpie/sessions`, [`sessions_mcp.go`](../../internal/gateway/sessions_mcp.go))
+  gives an agent `search_sessions(query, agent?, limit)` and
+  `read_session(session, find?, from?, max_chars?)`, as text: each hit's
+  `agent:id`, title, folder, time and the words round it; a read numbers
+  each message, shortens tool calls and answers, leaves thinking out, and
+  says how to go on (`from=`). Like Blackpie Memory it answers the agents on
+  this computer alone, never another computer's key or a web page. The
+  Library offers it as opt-in, run as `blackpie mcp sessions`
+  (`browsermcp.RunSessions`).
+
+Implementation: [`internal/sessions/said_index.go`](../../internal/sessions/said_index.go),
+`TranscriptAt` in [`transcript.go`](../../internal/sessions/transcript.go),
+the `said` route in [`sessions_manage.go`](../../internal/gui/sessions_manage.go).
+Verification: `TestSearchSaid*` (`TestSearchSaidReadsAGrownFileFromWhereItEnded`,
+`TestSearchSaidLeavesOutAgentsNotRead`), `TestSaidWords`, `TestSaidTerms`,
+`TestTranscriptAtStartsBeforeTheHit`, `TestSessionsMCP*`,
+`TestSessionsServerInDiscover`, `TestGatewayModeListsNoOwnSessions`;
+browser `sessions-said.test.cjs`, `library-sessions-mcp.test.cjs`.
 
 Verification: `TestGatewayConversation*` (`TestGatewayConversationNeedsTheClientsSession`
 and `TestGatewayConversationClientRequestPrefixedSession` for the two rules above), `TestGatewaySessionHistoryAndCalendar`,
@@ -565,7 +670,12 @@ those only accounts `AllowsAccount` lets it use, matched by the card's
 both; a card no account is known by, only where the list names none of
 the provider's). Remote cards (`From`) are never told. A refresh of a
 card outside the scope is refused, one naming none reads the scope's
-cards only, and a scope with no card answers the cards routes as held.
+cards only, and a scope with no card answers the cards routes as held. What
+was routed through an account in a window (`routed`) and the whole reckoned
+from it (`holds`, `spend`) count every key's calls, so `quotaScope.quotas`
+leaves them out (`TestHeldKeyToldNoRoutedUse`,
+`TestHeldKeyToldNoWindowHolds`); the kept cards and the history never have
+them.
 `TestHeldKeyToldItsOwnQuotas` covers each route for a provider-wide key,
 a key with some of a provider's models, an account-held key, a provider's
 only key, and a key told nothing, each red when its check is removed.
@@ -611,7 +721,14 @@ Discord): one per `brain/<conversation id>/` of `~/.gemini/antigravity-cli`,
 read from the same `transcript_full.jsonl` its calls are (`agyFiles`,
 [`agy.go`](../../internal/sessions/agy.go)). The steps give the times, the
 first prompt (out of agy's `<USER_REQUEST>` wrapper), the tool calls and the
-tokens, counted under the model `agy` since no step names one; a step agy
+tokens, counted under the model the conversation's own database
+(`conversations/<id>.db`) names for the step (`agyStepsOf`), else the one
+the step names, else `agy`. The model is found by the step's generator, then
+by the generator's `last_step_index`; the same read gives the call's times.
+The database and its `-wal` are part of the call source's size and time, so
+a model written after the step reads the calls again. The skills a prompt
+calls up and those read from a `SKILL.md` are counted (`agyAskedSkills`,
+`agyTools`). A step agy
 writes again replaces its tokens, read on or read whole. Its title and
 folder are its row of `conversation_summaries.db` (`title`, and the first
 local `workspace_uris` entry, `agyFolder` turning `file:///C:/…` into
@@ -619,16 +736,56 @@ local `workspace_uris` entry, `agyFolder` turning `file:///C:/…` into
 is the file's `rev` and a new title reads the conversation again; the
 database is read again only when it or its `-wal` changed, and a failed
 read keeps the rows read before. A row whose conversation has its
-`conversations/<id>.db` and no transcript (#1718; that database is protobuf,
-not read) is listed from the row alone: title, folder, `last_modified_time`,
+`conversations/<id>.db` and no transcript (#1718) is listed from the row alone: title, folder, `last_modified_time`,
 no tokens and no conversation to open (`readable`). Resume is `agy --conversation <id>`, which
 picks it up from any folder; when agy is set to use blackpie it is the
 agent's launch command (the gateway's variables and `--model`) with
 `--conversation` after it (`sessions.AgyStart`, set by package agent).
-Subagents (`parent_conversation_id`) and agy in WSL are not read.
-Verification: `TestAgySessions`, `TestAgyTitleLater`, `TestAgyGrows`,
+A subagent's conversation (`parent_conversation_id`) is filed under the one
+that started it (`agyFold`), its calls counted there and itself among the
+session's subagents; deleting the session deletes it too, each from the data
+folder it is in, and is refused while agy holds either's presence lock
+(`agyConversations`). On Windows, agy's conversations in a WSL distro's
+`~/.gemini/antigravity-cli` are read with the distro's other sessions.
+Verification: `TestAgySubagentFolded`, `TestAgyDeleteTakesSubagents`,
+`TestAgySkills`, `TestAgyModelWrittenLater`, `TestAgySessions`, `TestAgyTitleLater`, `TestAgyGrows`,
 `TestAgyTranscript`, `TestAgyFolder`, `TestAgyRowOnly`, on conversations agy 1.3.5 and 1.4.7
 wrote in a sandbox.
+
+The Antigravity desktop app's stable and Insiders stores are read by
+[`antigravity_app.go`](../../internal/sessions/antigravity_app.go):
+`~/.gemini/antigravity/conversations/*.db` and
+`~/.gemini/antigravity-insiders/conversations/*.db`, here and in WSL
+distros, both as the agent `antigravity`. Each conversation takes its title
+and workspace from the `conversation_summaries.db` beside its own store,
+including later title updates. Insiders session ids have an `insiders-`
+prefix, so equal ids in the two stores share no session or call.
+Sessions are read only with no resume command, and nothing of the app's is
+moved or deleted: `isAntigravityAppDir` keeps its folder from being taken
+for one of agy's when `~/.gemini` is given as an extra folder
+(`TestAntigravityAppNeverDeleted`).
+A call counts once by the vendor's response id its step names
+(`antigravityCallID`), since a subagent's call is written in its database
+and its parent's; a step with none counts by its conversation and step. The
+earliest database by modification time, then path, keeps a shared call, on
+the Sessions page as in Usage: `antigravityUsage` gives a later one's
+listing a copy without it and leaves the cached parse whole.
+The database's step text is encrypted and not read; what was said is read
+from `brain/<id>/.system_generated/logs/transcript_full.jsonl` in the same
+store (`antigravityTranscript`) through agy's reader, for the viewer, search
+and the Markdown export. A conversation without one is `ErrNoTranscript`.
+The app's calls name no session the gateway was sent, so one that went
+through blackpie is paired with the gateway's record by its tokens and time,
+as agy's are (`agyLocal`); an agy not connected on its own row follows the
+app's gateway, so a session-less record of either agent may be either's
+step (`agyGateway`). A call made straight to Google is priced as the
+`antigravity` subscription's.
+Verification: `TestAntigravityInsidersSessions`,
+`TestAntigravityAppSubagentCallOnce`, `TestAntigravityAppTranscript`,
+`TestSessionAntigravityConversation`, `TestWSLAntigravityApp`,
+`TestAgyStepThroughTheAppsGatewayCountedOnce`,
+`TestAntigravityAppCallThroughBlackpieCountedOnce`,
+`TestDirectAntigravityCallsPricedAsTheSubscription`.
 
 A read of every call decodes each file's cached shard, and over a long
 history that is tens of thousands of files (#2278: 68k shards, 415 MB).
@@ -765,6 +922,18 @@ arguments are never kept, not even masked.
   server, the Requested cell the tool, and the status Succeeded or
   Failed. The Purpose filter names `kind:mcp` "MCP tool"
   (`purposeKinds`, `purposes.js`).
+- **Counted by tool:** while the Purpose filter is `kind:mcp`
+  (`Filter.picksMCP`), a requests page also holds `Tools` (`tools` in
+  `/api/usage/requests`, `mcp_tools.go`; tomtanir and lyl50478600 on X):
+  each server and tool's calls among the rows the filter keeps, how many
+  failed, the last, and `per_day`, the calls over the days from the tool's
+  first call in the period to its end (now for one not ended), one at
+  least, or over the one day of a day's page. It is read from the probe
+  chunk only (`mcpTools`; the ledger path tallies its own rows), and for
+  no other purpose, so the cells, their cache and `settledCountVersion`
+  don't change. The page shows it as the Tool calls card under the chart
+  (`drawLedTools`, `#ledTools`), the most called first.
+  `TestMCPToolCallsCounted` and `usage-mcp-tools.test.cjs` cover it.
 
 `TestMCPToolCallIsARequestRow`, `TestMCPHubCallIsARequestRow`,
 `TestMCPCalledFromStdioIsARow` and the others in `mcp_calls_test.go`,

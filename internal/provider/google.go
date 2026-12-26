@@ -20,11 +20,13 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/binary"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"log"
+	"math"
 	"net/http"
 	"net/url"
 	"os"
@@ -89,6 +91,26 @@ var antigravityApp = googleApp{
 	callback: "/oauth-callback", loopback: "localhost",
 }
 
+// agyClientUnified is googleAuth.Client of a sign-in on agy 1.5.30+'s
+// unified track (agy_cli_signin.go, agy_unified.go): obtained and renewed
+// through the locally installed `agy` CLI so blackpie carries no unified
+// OAuth client secret of its own, and served through aicodeBase.
+const agyClientUnified = "unified"
+
+// onClient is a, an Antigravity app, configured for the track client names.
+// A unified sign-in speaks Google's AI Code API (aicodeBase) and renews
+// through the local `agy` CLI rather than Antigravity's older OAuth client.
+func (a googleApp) onClient(client string) googleApp {
+	if a.agent == "antigravity" && client == agyClientUnified {
+		a.clientID, a.clientSecret, a.scopes = "", "", nil
+		a.base, a.loadBase = aicodeBase, aicodeBase
+	}
+	return a
+}
+
+// unified says a is on agy's unified track (AI Code API, renewed via agy CLI).
+func (a googleApp) unified() bool { return a.agent == "antigravity" && a.base == aicodeBase }
+
 func googleAppOf(agent string) (googleApp, bool) {
 	switch agent {
 	case "gemini":
@@ -124,6 +146,10 @@ type googleAuth struct {
 	// Code Assist gave the account, or one the user named (Code Assist
 	// Standard and Enterprise ask for one).
 	Project string `json:"project,omitempty"`
+	// Client is the OAuth track the refresh token renews through: "" for
+	// the app's own (antigravityApp's for Antigravity), "unified" for
+	// agy's unified track (renewed via the local agy CLI).
+	Client string `json:"client,omitempty"`
 }
 
 // googleAccount is one signed-in Google account of an app.
@@ -213,7 +239,7 @@ func googleSaved(agent string, l savedLogin) (googleAccount, bool) {
 		a.Project = l.Project
 	}
 	app, _ := googleAppOf(agent)
-	return googleAccount{app: app, user: l.User, auth: a}, true
+	return googleAccount{app: app.onClient(a.Client), user: l.User, auth: a}, true
 }
 
 type googleLogin struct {
@@ -257,6 +283,9 @@ func googleSide(agent string) []sideLogin {
 func googleLoginList(agent string) []Login { return loginsOf(googleSide(agent)) }
 
 func switchGoogleLogin(agent, user string) error {
+	if agent == "antigravity" && antigravitySwitchesKeyring(user) {
+		return switchAntigravityAgyKeyring(user)
+	}
 	return switchSideLogin(agent, user, googleSide(agent))
 }
 
@@ -265,6 +294,9 @@ func setGoogleLoginOn(agent, user string, on bool) error {
 }
 
 func forgetGoogleLogin(agent, user string) error {
+	if agent == "antigravity" {
+		stopAgyGuardIfUser(user)
+	}
 	return forgetSideLogin(agent, user, googleSide(agent), nil)
 }
 
@@ -294,13 +326,7 @@ func SetGoogleProject(agent, user, project string) error {
 	if !found {
 		return fmt.Errorf("no %s account %q", agent, user)
 	}
-	googleState.Lock()
-	for k := range googleState.projects {
-		if strings.HasPrefix(k, agent+"\x00") {
-			delete(googleState.projects, k)
-		}
-	}
-	googleState.Unlock()
+	forgetGoogleProjects(agent, "")
 	return editSideLogin(agent, user, func(ls []savedLogin, i int) ([]savedLogin, error) {
 		ls[i].Project = strings.TrimSpace(project)
 		return ls, nil
@@ -383,6 +409,32 @@ type googleProject struct {
 	// is on ("free-tier", "standard-tier") and the Google One plan it pays
 	// for ("g1-pro-tier"), "" when not known
 	tier, paid string
+	user       string
+	known      bool
+	at         time.Time
+}
+
+const googleProjectTTL = 30 * time.Minute
+
+// forgetGoogleProjects drops cached Code Assist project/plan info so the
+// next read queries loadCodeAssist again (agent=="" drops all; user==""
+// drops every account of agent).
+func forgetGoogleProjects(agent, user string) {
+	googleState.Lock()
+	defer googleState.Unlock()
+	if agent == "" {
+		clear(googleState.projects)
+		return
+	}
+	prefix := agent + "\x00"
+	for k, p := range googleState.projects {
+		if !strings.HasPrefix(k, prefix) {
+			continue
+		}
+		if user == "" || strings.EqualFold(p.user, user) {
+			delete(googleState.projects, k)
+		}
+	}
 }
 
 // entitlements are the tiers to name in fetchAvailableModels'
@@ -402,16 +454,29 @@ func (p googleProject) entitlements() []string {
 	return out
 }
 
-// token is a live access token for the account.
-func (g googleAccount) token(ctx context.Context) (string, error) {
+// currentAuth includes any token renewed since this account was loaded.
+func (g googleAccount) currentAuth() googleAuth {
 	googleState.Lock()
 	t, ok := googleState.tokens[g.auth.RefreshToken]
 	googleState.Unlock()
 	if !ok {
-		t = g.auth
+		return g.auth
 	}
-	if t.AccessToken != "" && time.Until(time.UnixMilli(t.Expiry)) > 2*time.Minute {
+	return t
+}
+
+func (a googleAuth) live() bool {
+	return a.AccessToken != "" && time.Until(time.UnixMilli(a.Expiry)) > 2*time.Minute
+}
+
+// token is a live access token for the account.
+func (g googleAccount) token(ctx context.Context) (string, error) {
+	t := g.currentAuth()
+	if t.live() {
 		return t.AccessToken, nil
+	}
+	if g.app.unified() {
+		return g.renewUnifiedToken(ctx)
 	}
 	form := url.Values{"grant_type": {"refresh_token"}, "refresh_token": {g.auth.RefreshToken},
 		"client_id": {g.app.clientID}, "client_secret": {g.app.clientSecret}}
@@ -435,6 +500,52 @@ func (g googleAccount) token(ctx context.Context) (string, error) {
 	googleState.Lock()
 	googleState.tokens[g.auth.RefreshToken] = t
 	googleState.Unlock()
+	return t.AccessToken, nil
+}
+
+// unifiedForRenewal keeps agy's original metadata only for the sign-in
+// being renewed. A later sign-in may belong to another refresh token.
+func (g googleAccount) unifiedForRenewal() (string, error) {
+	raw := agyUnifiedSaved(g.user)
+	if s, ok := agyUnifiedOf(raw); ok && s.refreshToken() == g.auth.RefreshToken {
+		return raw, nil
+	}
+	return agyUnifiedPayload(g.user, "", g.auth)
+}
+
+// renewUnifiedToken asks the local agy CLI for a new access token.
+func (g googleAccount) renewUnifiedToken(ctx context.Context) (string, error) {
+	raw, err := g.unifiedForRenewal()
+	if err != nil {
+		return "", fmt.Errorf("%s is signed out (%v); sign in again from blackpie", g.app.name, err)
+	}
+	refreshed, err := agyRefreshUnified(ctx, raw)
+	if err != nil {
+		if errors.Is(err, errNoAgyCLI) {
+			return "", errors.New("Antigravity unified sign-in requires the `agy` CLI to renew; install agy or sign in again")
+		}
+		return "", fmt.Errorf("%s is signed out (%v); sign in again from blackpie", g.app.name, err)
+	}
+	return g.keepUnifiedToken(refreshed)
+}
+
+// keepUnifiedToken also lets a quota read supply the renewal needed to
+// list models, so one refresh never has to launch agy twice.
+func (g googleAccount) keepUnifiedToken(refreshed string) (string, error) {
+	fresh, ok := agyUnifiedOf(refreshed)
+	if !ok || fresh.accessToken() == "" || !fresh.expiry().After(time.Now()) || !strings.EqualFold(fresh.Email, g.user) {
+		return "", fmt.Errorf("%s returned no renewed token for this account", g.app.name)
+	}
+	t := googleAuth{
+		AccessToken:  fresh.accessToken(),
+		RefreshToken: g.auth.RefreshToken,
+		Expiry:       fresh.expiry().UnixMilli(),
+		Client:       agyClientUnified,
+	}
+	googleState.Lock()
+	googleState.tokens[g.auth.RefreshToken] = t
+	googleState.Unlock()
+	_, _, _ = storeAgyUnified(refreshed, g.auth.RefreshToken)
 	return t.AccessToken, nil
 }
 
@@ -562,7 +673,7 @@ func (g googleAccount) project(ctx context.Context) (googleProject, error) {
 	googleState.Lock()
 	p, ok := googleState.projects[key]
 	googleState.Unlock()
-	if ok {
+	if ok && time.Since(p.at) < googleProjectTTL {
 		return p, nil
 	}
 	var err error
@@ -574,9 +685,13 @@ func (g googleAccount) project(ctx context.Context) (googleProject, error) {
 	if err != nil {
 		return googleProject{}, err
 	}
-	googleState.Lock()
-	googleState.projects[key] = p
-	googleState.Unlock()
+	if p.known {
+		p.user = g.user
+		p.at = time.Now()
+		googleState.Lock()
+		googleState.projects[key] = p
+		googleState.Unlock()
+	}
 	return p, nil
 }
 
@@ -671,10 +786,10 @@ func (g googleAccount) geminiProject(ctx context.Context) (googleProject, error)
 	}
 	if load.CurrentTier != nil {
 		if load.CloudaicompanionProject != "" {
-			return googleProject{id: string(load.CloudaicompanionProject), plan: load.plan()}, nil
+			return googleProject{id: string(load.CloudaicompanionProject), plan: load.plan(), known: true}, nil
 		}
 		if want != "" {
-			return googleProject{id: want, plan: load.plan()}, nil
+			return googleProject{id: want, plan: load.plan(), known: true}, nil
 		}
 		return googleProject{}, g.needsProject("")
 	}
@@ -703,7 +818,7 @@ func (g googleAccount) geminiProject(ctx context.Context) (googleProject, error)
 	if id == "" {
 		return googleProject{}, g.needsProject("")
 	}
-	return googleProject{id: id, plan: tier.Name}, nil
+	return googleProject{id: id, plan: tier.Name, known: true}, nil
 }
 
 // needsProject says a Code Assist Standard or Enterprise account needs a
@@ -723,7 +838,12 @@ func (g googleAccount) needsProject(why string) error {
 // antigravityProject sets the account up as Antigravity does.
 // A project kept with the sign-in is still the one used, but the account's
 // tiers are asked for all the same: fetchAvailableModels names them.
+// A unified sign-in talks to aicode.googleapis.com, which uses no Code
+// Assist project or onboarding.
 func (g googleAccount) antigravityProject(ctx context.Context) (googleProject, error) {
+	if g.app.unified() {
+		return googleProject{known: true}, nil
+	}
 	var load loadCodeAssistReply
 	body := map[string]any{"metadata": map[string]any{"ideType": "ANTIGRAVITY"}}
 	err := g.call(ctx, g.app.loadBase, "loadCodeAssist", body, &load, nil)
@@ -736,13 +856,13 @@ func (g googleAccount) antigravityProject(ctx context.Context) (googleProject, e
 			log.Printf("antigravity %s: loadCodeAssist: %v; using the project kept with the sign-in, its tier not known", g.user, err)
 			return googleProject{id: g.auth.Project}, nil
 		}
-		return googleProject{id: g.auth.Project, plan: load.plan(), tier: cur, paid: paid}, nil
+		return googleProject{id: g.auth.Project, plan: load.plan(), tier: cur, paid: paid, known: true}, nil
 	}
 	if err != nil {
 		return googleProject{}, err
 	}
 	if load.CloudaicompanionProject != "" {
-		return googleProject{id: string(load.CloudaicompanionProject), plan: load.plan(), tier: cur, paid: paid}, nil
+		return googleProject{id: string(load.CloudaicompanionProject), plan: load.plan(), tier: cur, paid: paid, known: true}, nil
 	}
 	tier := load.defaultTier()
 	if tier.ID == "" || tier.ID == "legacy-tier" {
@@ -770,7 +890,7 @@ func (g googleAccount) antigravityProject(ctx context.Context) (googleProject, e
 		}
 		return googleProject{}, errors.New(msg)
 	}
-	return googleProject{id: id, plan: tier.Name, tier: tier.ID, paid: paid}, nil
+	return googleProject{id: id, plan: tier.Name, tier: tier.ID, paid: paid, known: true}, nil
 }
 
 // onboardPoll is how long onboarding waits between asks; a var for tests.
@@ -976,8 +1096,13 @@ type googleModelInfo struct {
 	picker    int // its place in Antigravity's model picker, from 1; 0 not there
 }
 
-// modelInfo asks Code Assist which models the account has.
+// modelInfo asks Code Assist (or AI Code for a unified Antigravity
+// sign-in) which models the account has.
 func (g googleAccount) modelInfo(ctx context.Context) ([]googleModelInfo, error) {
+	if g.app.unified() {
+		infos, _, err := g.aicodeModelsAndQuota(ctx, false)
+		return infos, err
+	}
 	p, err := g.project(ctx)
 	if err != nil {
 		return nil, err
@@ -1010,7 +1135,7 @@ func (g googleAccount) modelInfo(ctx context.Context) ([]googleModelInfo, error)
 		sent := ""
 		tiers := g.askTiers(p)
 		for i, t := range tiers {
-			body := map[string]any{"project": p.id}
+			body := projectIn(map[string]any{}, p.id)
 			ask := ctx
 			if t != "" {
 				body["entitlement"] = map[string]any{"userTier": t}
@@ -1136,7 +1261,7 @@ func (g googleAccount) modelInfo(ctx context.Context) ([]googleModelInfo, error)
 				TokenType         string   `json:"tokenType"`
 			} `json:"buckets"`
 		}
-		if err := g.call(ctx, g.app.base, "retrieveUserQuota", map[string]any{"project": p.id}, &res, nil); err != nil {
+		if err := g.call(ctx, g.app.base, "retrieveUserQuota", projectIn(map[string]any{}, p.id), &res, nil); err != nil {
 			return nil, err
 		}
 		f := g.flags(ctx, p.id)
@@ -1245,7 +1370,26 @@ func (g googleAccount) fallbackModels() []catalog.Model {
 // quota is how much of each model's allowance the account has used.
 func (g googleAccount) quota(ctx context.Context, plan string) SubscriptionQuota {
 	q := SubscriptionQuota{Provider: g.app.agent, Name: g.app.name, Icon: g.app.icon, Plan: plan, User: g.user, Windows: []QuotaWindow{}}
-	infos, err := g.modelInfo(ctx)
+	var (
+		infos        []googleModelInfo
+		cliPools     []QuotaWindow
+		aicodeGroups []quotaSummaryGroup
+		err          error
+	)
+	if g.app.unified() {
+		cliPools, err = g.agyUsageQuota(ctx)
+		switch {
+		case errors.Is(err, errNoAgyCLI):
+			// A live unified token on a machine without agy can still
+			// read AI Code. Never mask a failed CLI read with that result.
+			infos, aicodeGroups, err = g.aicodeModelsAndQuota(ctx, true)
+		case err == nil:
+			// Model discovery is optional once usage supplied the pools.
+			infos, _ = g.modelInfo(ctx)
+		}
+	} else {
+		infos, err = g.modelInfo(ctx)
+	}
 	if err != nil {
 		q.Error = err.Error()
 		return q
@@ -1256,6 +1400,10 @@ func (g googleAccount) quota(ctx context.Context, plan string) SubscriptionQuota
 		// subscription's, for the picker, routing and its bar, without a
 		// probe or a sync (01huadalang on Discord)
 		noteAntigravityList(g.user, g.app.base, g.antigravityList(infos))
+	}
+	if len(cliPools) != 0 {
+		q.Windows = append(agyModelWindows(infos, cliPools), cliPools...)
+		return q
 	}
 	for _, mi := range infos {
 		if mi.remaining < 0 {
@@ -1276,10 +1424,17 @@ func (g googleAccount) quota(ctx context.Context, plan string) SubscriptionQuota
 		q.Windows = append(q.Windows, w)
 	}
 	if g.app.agent == "antigravity" {
-		q.Windows = append(q.Windows, g.pools(ctx, q.Windows)...)
+		if g.app.unified() {
+			q.Windows = append(q.Windows, g.poolsFromGroups(aicodeGroups, q.Windows)...)
+		} else {
+			q.Windows = append(q.Windows, g.pools(ctx, q.Windows)...)
+		}
 	}
-	if p, err := g.project(ctx); err == nil && q.Plan == "" {
+	if p, err := g.project(ctx); err == nil && p.known && p.plan != "" {
 		q.Plan = p.plan
+		if g.user != "" {
+			noteSavedLoginPlan(g.app.agent, g.user, p.plan)
+		}
 	}
 	return q
 }
@@ -1304,46 +1459,64 @@ func (g googleAccount) pools(ctx context.Context, ws []QuotaWindow) []QuotaWindo
 		return nil
 	}
 	var res struct {
-		Groups []struct {
-			DisplayName string `json:"displayName"`
-			Description string `json:"description"`
-			Buckets     []struct {
-				BucketID          string   `json:"bucketId"`
-				Window            string   `json:"window"`
-				RemainingFraction *float64 `json:"remainingFraction"`
-				ResetTime         string   `json:"resetTime"`
-				DisplayName       string   `json:"displayName"`
-				Disabled          bool     `json:"disabled"`
-			} `json:"buckets"`
-		} `json:"groups"`
+		Groups []quotaSummaryGroup `json:"groups"`
 	}
-	if err := g.call(ctx, g.app.base, "retrieveUserQuotaSummary", map[string]any{"project": p.id}, &res, nil); err != nil {
+	if err := g.call(ctx, g.app.base, "retrieveUserQuotaSummary", projectIn(map[string]any{}, p.id), &res, nil); err != nil {
 		return nil
 	}
+	return g.poolsFromGroups(res.Groups, ws)
+}
+
+func (g googleAccount) poolsFromGroups(src []quotaSummaryGroup, ws []QuotaWindow) []QuotaWindow {
 	type group struct {
 		pool, about string
-		five        bool // has its 5 hours, which stand in for its models'
+		five        int   // its 5 hours' window in out, which stand in for its models'; -1 without
+		all         []int // each of its windows in out
 	}
+	var shape []string // each group's name and buckets, for the log
+	for _, gr := range src {
+		var ids []string
+		for _, b := range gr.Buckets {
+			id := cmp.Or(b.BucketID, b.Window, b.RefreshWindowLabel)
+			if b.Disabled {
+				id += " (disabled)"
+			}
+			ids = append(ids, id)
+		}
+		shape = append(shape, fmt.Sprintf("%q [%s]", gr.DisplayName, strings.Join(ids, ", ")))
+	}
+	noteQuotaSummary(g.user, shape)
 	var out []QuotaWindow
 	var groups []group
-	for _, gr := range res.Groups {
+	for _, gr := range src {
 		pool := poolName(gr.DisplayName)
 		if pool == "" {
 			continue
 		}
-		n, fiveHour := 0, false
+		// Code Assist answers some unified/new-client calls with a single
+		// "All Models" group listing every per-model bucket and no time
+		// window; pooling those under "All" puts dozens of meters on one
+		// row, so skip a catch-all group that carries no timed windows.
+		if strings.EqualFold(pool, "all") && !slices.ContainsFunc(gr.Buckets, func(b quotaSummaryBucket) bool {
+			w := strings.ToLower(cmp.Or(b.Window, b.RefreshWindowLabel))
+			return !b.Disabled && (w == "5h" || w == "weekly")
+		}) {
+			continue
+		}
+		n, five, all := 0, -1, []int(nil)
 		for _, b := range gr.Buckets {
 			if b.Disabled {
 				continue
 			}
 			w := QuotaWindow{Pool: pool, Used: 100, Aside: true}
-			switch strings.ToLower(b.Window) {
+			win := cmp.Or(b.Window, b.RefreshWindowLabel)
+			switch strings.ToLower(win) {
 			case "5h":
 				w.Name, w.Span = "5 hours", 5*time.Hour
 			case "weekly":
 				w.Name, w.Span = "7 days", 7*24*time.Hour
 			default:
-				for _, s := range []string{b.DisplayName, b.Window, b.BucketID} {
+				for _, s := range []string{b.DisplayName, win, b.BucketID} {
 					if w.Name == "" {
 						w.Name = s
 					}
@@ -1359,14 +1532,18 @@ func (g googleAccount) pools(ctx context.Context, ws []QuotaWindow) []QuotaWindo
 				w.ResetsAt = &t
 				w.ResetSecs = int64(max(time.Until(t), 0) / time.Second)
 			}
+			if w.Span == modelSpan && five < 0 {
+				five = len(out)
+			}
+			all = append(all, len(out))
 			out = append(out, w)
 			n++
-			fiveHour = fiveHour || w.Span == modelSpan
 		}
 		if n > 0 {
-			groups = append(groups, group{pool, strings.ToLower(gr.DisplayName + " " + gr.Description), fiveHour})
+			groups = append(groups, group{pool, strings.ToLower(gr.DisplayName + " " + gr.Description), five, all})
 		}
 	}
+	own := map[string]bool{} // a model's own pool made below, by its name
 	for i := range ws {
 		if ws[i].Pool != "" || ws[i].Family == "" {
 			continue
@@ -1380,14 +1557,91 @@ func (g googleAccount) pools(ctx context.Context, ws []QuotaWindow) []QuotaWindo
 		// GPT-OSS"), one with its 5 hours: without them its models' own
 		// stand (#745); a group that says a version ("Gemini 4 Argon") is
 		// its model's alone, never the family's
+		//
+		// A model whose own 5 hours read otherwise than the group's is
+		// not drawing on it: the summary left out the group it does draw
+		// on (Gemini 4 Argon on an account whose summary has no such
+		// group), and folded into the family's pool its reading would be
+		// hidden behind the family's (runking on Discord). It is a pool of
+		// its own, named as Google names the model.
+		//
+		// A model read as another of the group's windows is drawing on
+		// the group all the same: with the group's week used up and its
+		// 5 hours not, Google gives each of its models the week's reading,
+		// and a pool of each model's own showed the group's week again
+		// beside it, one ring a model (stacofman on X).
 		for _, gr := range groups {
-			if gr.five && !versioned(gr.pool) && strings.Contains(gr.about, strings.ToLower(ws[i].Family)) {
-				ws[i].Pool = gr.pool
+			if gr.five >= 0 && !versioned(gr.pool) && strings.Contains(gr.about, strings.ToLower(ws[i].Family)) {
+				if sameReading(ws[i], out[gr.five]) {
+					ws[i].Pool = gr.pool
+				} else if j := slices.IndexFunc(gr.all, func(k int) bool { return k != gr.five && sameReading(ws[i], out[k]) }); j >= 0 {
+					ws[i].Pool, ws[i].Span = gr.pool, out[gr.all[j]].Span
+				} else if name := modelPool(ws[i]); name != "" {
+					ws[i].Pool = name
+					// its reading's span as its reset tells: Argon's,
+					// a week's (#4585), is past any 5 hours
+					w := ws[i]
+					w.Name, w.Span = "5 hours", modelSpan
+					if w.ResetsAt != nil && time.Until(*w.ResetsAt) > modelSpan+time.Minute {
+						w.Name, w.Span = "7 days", 7*24*time.Hour
+						ws[i].Span = w.Span
+					}
+					if !own[name] {
+						own[name] = true
+						w.Model, w.Family, w.Aside = "", "", true
+						out = append(out, w)
+					}
+				}
 				break
 			}
 		}
 	}
 	return out
+}
+
+// sameReading is whether a model's own 5 hours (m) read as its group's (p)
+// do: the same share left and, both told, the same reset to a minute, as
+// the two replies give one allowance.
+func sameReading(m, p QuotaWindow) bool {
+	if math.Abs(m.Used-p.Used) > 0.5 {
+		return false
+	}
+	if m.ResetsAt == nil || p.ResetsAt == nil {
+		return true // a model's left out when its 5 hours haven't started
+	}
+	d := m.ResetsAt.Sub(*p.ResetsAt)
+	return d < time.Minute && d > -time.Minute
+}
+
+// modelPool is the name of a pool of one model's own: its name as Google
+// gives it, without the level ("Gemini 4 Argon (High)" is Gemini 4
+// Argon), so the levels of one model, read alike, share it.
+func modelPool(w QuotaWindow) string {
+	name := strings.TrimSpace(w.Name)
+	if i := strings.Index(name, " ("); i > 0 {
+		name = strings.TrimSpace(name[:i])
+	}
+	return name
+}
+
+// summaryShapes is the last shape of each account's quota summary logged,
+// by a hash of the account, so a change is logged once, not every read.
+var summaryShapes sync.Map
+
+// noteQuotaSummary logs the groups and bucket ids a quota summary had,
+// (parts), when they differ from the last read's: what a report of a missing or
+// misnamed group needs. No token, no account: the account is a hash.
+func noteQuotaSummary(user string, parts []string) {
+	text := strings.Join(parts, "; ")
+	if text == "" {
+		text = "no groups"
+	}
+	sum := sha256.Sum256([]byte(strings.ToLower(user)))
+	key := hex.EncodeToString(sum[:4])
+	if old, ok := summaryShapes.Swap(key, text); ok && old == text {
+		return
+	}
+	log.Printf("antigravity account %s: quota summary groups: %s", key, text)
 }
 
 // poolNames is whether a quota group's name (pool) is a model's own: the
@@ -1491,6 +1745,9 @@ func googleProvider(g googleAccount, plan string) Provider {
 		if err != nil {
 			return err
 		}
+		if g.app.unified() {
+			return g.aicodeSign(req, body, tok)
+		}
 		p, err := g.project(ctx)
 		if err != nil {
 			return err
@@ -1532,7 +1789,8 @@ func codeAssistEnvelope(agent string, body []byte, project string, flags geminiF
 		return nil, "", err
 	}
 	model, _ := env["model"].(string)
-	env["project"] = project
+	delete(env, "project")
+	projectIn(env, project)
 	id := randomToken(12)
 	if agent == "antigravity" {
 		env["userAgent"] = "antigravity"
@@ -1550,6 +1808,15 @@ func codeAssistEnvelope(agent string, body []byte, project string, flags geminiF
 	}
 	out, err := json.Marshal(env)
 	return out, model, err
+}
+
+// projectIn names project in a Code Assist request's body m: left out when
+// the account has none, as a sign-in of agy's unified client hasn't.
+func projectIn(m map[string]any, project string) map[string]any {
+	if project != "" {
+		m["project"] = project
+	}
+	return m
 }
 
 // antigravitySession names the conversation as Antigravity does: from its
@@ -1637,6 +1904,7 @@ func googleExchange(ctx context.Context, app googleApp, code, verifier, redirect
 		AccessToken  string `json:"access_token"`
 		RefreshToken string `json:"refresh_token"`
 		ExpiresIn    int64  `json:"expires_in"`
+		IDToken      string `json:"id_token"`
 	}
 	if err := postToken(ctx, googleTokenURL, "application/x-www-form-urlencoded", []byte(form.Encode()), &tok); err != nil {
 		return googleAccount{}, "", err
@@ -1646,9 +1914,17 @@ func googleExchange(ctx context.Context, app googleApp, code, verifier, redirect
 	}
 	g := googleAccount{app: app, auth: googleAuth{AccessToken: tok.AccessToken, RefreshToken: tok.RefreshToken,
 		Expiry: time.Now().Add(time.Duration(tok.ExpiresIn) * time.Second).UnixMilli()}}
-	who, err := googleWho(ctx, tok.AccessToken)
-	if err != nil {
-		return googleAccount{}, "", err
+	if app.unified() {
+		g.auth.Client = agyClientUnified
+	}
+	// whose: the ID token says (agy's unified client sends one), else
+	// Google's userinfo
+	who := claimString(jwtClaims(tok.IDToken), "email")
+	if who == "" {
+		var err error
+		if who, err = googleWho(ctx, tok.AccessToken); err != nil {
+			return googleAccount{}, "", err
+		}
 	}
 	g.user = who
 	// kept even when Code Assist has no project for it yet: a Standard

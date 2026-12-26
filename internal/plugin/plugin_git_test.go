@@ -3,6 +3,7 @@ package plugin
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io/fs"
 	"net/http"
@@ -72,7 +73,12 @@ func init() {
 
 func fakeBun(args []string) error {
 	if f, err := os.OpenFile(os.Getenv("BLACKPIE_FAKE_BUN_LOG"), os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o644); err == nil {
-		fmt.Fprintln(f, strings.Join(args, " "))
+		line := strings.Join(args, " ")
+		if os.Getenv("BLACKPIE_FAKE_BUN_MIRROR_LACKS") != "" {
+			// where it was told to install from
+			line += " registry=" + os.Getenv("BUN_CONFIG_REGISTRY")
+		}
+		fmt.Fprintln(f, line)
 		f.Close()
 	}
 	if len(args) < 3 || args[1] != "--ignore-scripts" {
@@ -103,6 +109,16 @@ func fakeBun(args []string) error {
 			if s == spec && lock[n] != "" {
 				return nil // as bun: the lock's commit stays
 			}
+		}
+		// a version npmmirror hasn't copied yet, asked of it, as Bun 1.4.5
+		// says it: nothing written
+		if v := os.Getenv("BLACKPIE_FAKE_BUN_MIRROR_LACKS"); v != "" && strings.HasSuffix(spec, "@"+v) &&
+			strings.Contains(os.Getenv("BUN_CONFIG_REGISTRY"), "npmmirror") {
+			fmt.Println("bun add v1.4.5 (1e4d3b63)")
+			fmt.Println("Resolving dependencies")
+			fmt.Printf("error: No version matching %q found for specifier %q (but package exists)\n", v, Name(spec))
+			fmt.Println("error: " + spec + " failed to resolve")
+			return errors.New("exit 1")
 		}
 		if !IsGit(spec) {
 			name := Name(spec)
@@ -166,7 +182,9 @@ func fakeFetch(spec string) (name, commit string, err error) {
 	s, ref, _ := strings.Cut(spec, "#")
 	var url, ghRepo string
 	switch {
-	case strings.HasPrefix(s, "git+file://"):
+	case strings.HasPrefix(s, "git+file://"), strings.HasPrefix(s, "git+https://"), strings.HasPrefix(s, "git+http://"):
+		// an http(s) one through git itself, as bun clones a host that
+		// isn't GitHub's: a test points it at a folder by insteadOf
 		url = strings.TrimPrefix(s, "git+")
 	case strings.HasPrefix(s, "github:"), strings.HasPrefix(s, "https://github.com/"), IsGit(s) && !strings.Contains(s, ":"):
 		ghRepo = strings.TrimSuffix(strings.TrimPrefix(strings.TrimPrefix(s, "github:"), "https://github.com/"), ".git")

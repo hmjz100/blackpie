@@ -49,7 +49,7 @@ func runningAlready(showMain bool, link string) bool {
 		// by its bundle id: the blackpie running may be another copy of the
 		// app, which opening this one's path wouldn't reach
 		if update.Bundle() != "" {
-			proc.Command("open", "-b", "com.hmjz100.blackpie").Run()
+			proc.Command("open", "-b", "io.github.hmjz100.blackpie").Run()
 		}
 	}
 	return true

@@ -77,6 +77,14 @@ var desktopApps = map[string]desktopApp{
 	// electron-builder registers it under, the UUID v5 of the appId in its
 	// namespace, as dsh's above is of com.deepseek.dsh. Linux's deb links
 	// /usr/bin/penguin, so Bin finds it there.
+	// cc-haha's desktop app, Claude Code Haha (NanmiCoder/cc-haha's
+	// desktop/package.json): electron-builder, appId
+	// com.claude-code-haha.desktop. Its Windows installer is an assisted
+	// per-user NSIS one, so it goes to %LOCALAPPDATA%\Programs\Claude Code
+	// Haha unless the user picks another folder; guid is the UUID v5 of the
+	// appId, as dsh's above. Its deb installs /opt/Claude Code Haha, whose
+	// executable is the package's name.
+	"cc-haha": {id: "com.claude-code-haha.desktop", names: []string{"Claude Code Haha.app"}, win: filepath.Join("Claude Code Haha", "Claude Code Haha.exe"), guid: "f01cf2f0-8fe7-55b9-af4b-027bcf9c2cfe"},
 	"penguin": {id: "com.prismshadow.penguinharness", names: []string{"PenguinHarness.app"}, win: filepath.Join("PenguinHarness", "PenguinHarness.exe"), guid: "8bb9acb7-2bdc-596b-9669-7b014ab1c47f"},
 	// The CodeBuddy IDE (Tencent's VS Code fork, 4.12.2: CodeBuddy.app,
 	// com.tencent.codebuddy, from codebuddy.ai; CodeBuddy CN.app,
@@ -86,6 +94,19 @@ var desktopApps = map[string]desktopApp{
 	// Windows only the rule that a desktop app's folder is never gone holds.
 	"codebuddy": {id: "com.tencent.codebuddy", names: []string{"CodeBuddy.app"},
 		more: []desktopApp{{id: "com.tencent.codebuddycn", names: []string{"CodeBuddy CN.app"}}}},
+	// Antigravity's app (antigravity.go), not Antigravity IDE
+	// (com.google.antigravity-ide). On Windows Google's
+	// Antigravity-x64.exe (2.32.1 from antigravity.google/download) is
+	// electron-builder's per-user NSIS installer, package antigravity: a
+	// real 2.30.0 install on the Windows box is
+	// %LOCALAPPDATA%\Programs\antigravity\Antigravity.exe, registered
+	// under HKCU's Uninstall\121a0be4-… (the UUID v5 of
+	// com.google.antigravity, as dsh's) with its DisplayVersion. A fresh
+	// install writes no ~/.gemini/antigravity, so with only the file its
+	// backend writes the app went unfound there (JJasonsun on Discord).
+	// Linux has only a tarball to unpack anywhere, which writes no desktop
+	// entry: there the file its backend writes finds it.
+	"antigravity": {id: "com.google.antigravity", names: []string{"Antigravity.app"}, win: filepath.Join("antigravity", "Antigravity.exe"), guid: "121a0be4-63bd-531e-acf8-fc3924c7e984"},
 }
 
 // appFolders are where apps are installed; a var so tests can point it

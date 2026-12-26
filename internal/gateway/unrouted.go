@@ -61,12 +61,12 @@ var unroutedShow, unroutedUnknown, unroutedMost = 15 * time.Second, 30 * time.Se
 
 // unroutedWatched is whether a request to path is an agent's turn, which
 // is given a route once blackpie knows where it goes: Chat, Responses,
-// Messages, Gemini and Codex's own backend. A compaction or a model list
+// Messages, Gemini (Interactions too) and Codex's own backend. A compaction or a model list
 // has no route of its own, and an MCP or a search call is not a turn.
 func unroutedWatched(path string) bool {
 	switch path {
 	case "/v1/chat/completions", "/chat/completions", "/v1/responses", "/responses",
-		"/v1/messages", "/messages", CodexPath + "/responses":
+		"/v1/messages", "/messages", CodexPath + "/responses", interactionsPath:
 		return true
 	}
 	return strings.HasPrefix(path, "/v1beta/models/") && (strings.HasSuffix(path, ":generateContent") || strings.HasSuffix(path, ":streamGenerateContent"))
@@ -536,7 +536,12 @@ func (s *Server) watchUnrouted(w http.ResponseWriter, r *http.Request, f *inflig
 	held := new(atomic.Pointer[unroutedHold])
 	held.Store(u)
 	r = r.WithContext(context.WithValue(ctx, unroutedKey{}, held))
-	if r.Body != nil && r.Body != http.NoBody {
+	if b, ok := r.Body.(socketPostBody); ok {
+		// The whole socket frame arrived before this POST was assembled.
+		u.bodyRead.Store(int64(b.Len()))
+		u.bodyLast.Store(time.Now().UnixNano())
+		u.bodyStopped.Store(true)
+	} else if r.Body != nil && r.Body != http.NoBody {
 		r.Body = waitedBody{r.Body, u}
 	}
 	u.r = r

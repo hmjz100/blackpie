@@ -10,6 +10,8 @@
 // (lutra_fs on Discord: the search was an address in Settings alone).
 // `blackpie mcp vision` is image recognition's (gateway.VisionMCPPath), the
 // Library's Blackpie Image Recognition (matrix0487 on Discord, #4653).
+// `blackpie mcp sessions` is the sessions' (gateway.SessionsMCPPath): what
+// was said in every agent's sessions on this computer.
 package browsermcp
 
 import (
@@ -54,6 +56,21 @@ func RunVision(args []string) error {
 		return fmt.Errorf("blackpie mcp vision takes no arguments")
 	}
 	return serveVision(os.Stdin, os.Stdout, gatewayBase())
+}
+
+// RunSessions serves the sessions MCP server on stdin and stdout until
+// stdin ends.
+func RunSessions(args []string) error {
+	if len(args) > 0 {
+		return fmt.Errorf("blackpie mcp sessions takes no arguments")
+	}
+	return serveSessions(os.Stdin, os.Stdout, gatewayBase())
+}
+
+// serveSessions passes each line to the gateway's sessions server. A
+// search while the index is first made reads for a few seconds.
+func serveSessions(in io.Reader, out io.Writer, base string) error {
+	return relay(in, &bridge{base: base, path: gateway.SessionsMCPPath, title: "Blackpie Sessions", client: &http.Client{Timeout: time.Minute}, out: out})
 }
 
 func gatewayBase() string {
@@ -125,6 +142,28 @@ func imageFrom(b []byte, wd string) []byte {
 	return out
 }
 
+// callerSession is the browser session a message goes on in: the hub's
+// caller's, which blackpie's MCP router names in a call's _meta
+// (gateway.HubSessionMeta) since it runs this one process for every agent
+// behind it, else this process's own. Two agents behind the router then
+// work in tabs of their own, as two given this server directly do.
+func callerSession(b []byte, own string) string {
+	var m struct {
+		Method string `json:"method"`
+		Params struct {
+			Meta map[string]json.RawMessage `json:"_meta"`
+		} `json:"params"`
+	}
+	var v string
+	if json.Unmarshal(b, &m) != nil || m.Method != "tools/call" || json.Unmarshal(m.Params.Meta[gateway.HubSessionMeta], &v) != nil {
+		return own
+	}
+	if v = strings.TrimSpace(v); v == "" {
+		return own
+	}
+	return "hub:" + v
+}
+
 func relay(in io.Reader, s *bridge) error {
 	sc := bufio.NewScanner(in)
 	sc.Buffer(make([]byte, 64<<10), max(s.most, 16<<20))
@@ -191,7 +230,7 @@ func (s *bridge) pass(m message, body []byte) {
 	r.Header.Set("Accept", "application/json")
 	r.Header.Set("Authorization", "Bearer "+gateway.Token)
 	if s.session != "" {
-		r.Header.Set(gateway.BrowserSessionHeader, s.session)
+		r.Header.Set(gateway.BrowserSessionHeader, callerSession(body, s.session))
 	}
 	resp, err := s.client.Do(r)
 	if err != nil {

@@ -128,11 +128,52 @@ func Stale(target, dir, exe string) bool {
 	return !same(target, exe) || !same(dir, filepath.Dir(exe))
 }
 
+// UninstallArgs are what Windows' Installed apps runs blackpie with for its
+// Uninstall: the app's window on Settings › Uninstall blackpie, which asks
+// first and puts every agent back before blackpie's files go. It is started
+// with no console, so the terminal's `blackpie uninstall` couldn't ask.
+var UninstallArgs = []string{"uninstall", "--window"}
+
+// UninstallCommand is the command line Installed apps runs for exe.
+func UninstallCommand(exe string) string {
+	return `"` + exe + `" ` + strings.Join(UninstallArgs, " ")
+}
+
+// ProductCode names blackpie's Installed apps entry, the key under
+// …\CurrentVersion\Uninstall. winget reads that name as the app's
+// product code and takes an entry for the package declaring it. Under
+// "blackpie", winget took it for newdee.Blackpie; using blackpie's own code
+// keeps it distinct from both newdee.Blackpie and upstream blackpie.
+const ProductCode = "ai.blackpie.blackpie"
+
+// LegacyProductCode is the name the entry had before ProductCode. An
+// entry under it is moved, while it is blackpie/blackpie's (OwnUninstall).
+const LegacyProductCode = "blackpie"
+
+// UpstreamProductCode is the key upstream blackpie writes; an entry under it
+// pointing to this install (OwnUninstall) is also cleaned up when blackpie
+// registers its own entry.
+const UpstreamProductCode = "ai.useblackpie.blackpie"
+
+// Publisher is the entry's publisher, distinct from other Blackpie packages
+// in winget.
+const Publisher = "blackpie"
+
+// OwnUninstall reports whether cmd, an entry's UninstallString, is the
+// one blackpie writes (UninstallCommand): the entry is blackpie's. Another
+// app's entry under the same name (newdee.Blackpie's runs its
+// uninstall.exe) is not, and stays.
+func OwnUninstall(cmd string) bool {
+	exe, ok := strings.CutSuffix(cmd, `" `+strings.Join(UninstallArgs, " "))
+	return ok && len(exe) > 1 && exe[0] == '"' && !strings.Contains(exe[1:], `"`)
+}
+
 // what Remove asks of the system besides startMenu; the tests put fakes in
 var unregister = unregisterAppPath
 
 // Remove takes out what Ensure made, for blackpie uninstall: the Start menu
-// shortcut, the App Paths entry while it names exe (or an exe gone), and
+// shortcut, the App Paths and Installed apps entries while they name exe
+// (or an exe gone), and
 // the record of having made them. A portable blackpie made none, and an
 // entry another copy of blackpie registered stays that copy's.
 func Remove(exe string) error {

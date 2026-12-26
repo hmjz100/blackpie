@@ -36,8 +36,12 @@ var Vars = []string{
 	"BLACKPIE_ZED_BIN", "BLACKPIE_ZED_CONFIG_DIR", "BLACKPIE_ZED_PROCESS_NAMES",
 	// Codex's state database, when it is kept apart from CODEX_HOME
 	"CODEX_SQLITE_HOME",
-	// Gemini CLI's session/config home
-	"GEMINI_CLI_HOME",
+	// Gemini CLI and Antigravity CLI's session/config homes
+	"GEMINI_CLI_HOME", "GEMINI_HOME",
+	// the gateway Antigravity's app takes ahead of its settings file
+	"AGY_LLM_GATEWAY_URL",
+	// the WSL distro Antigravity's app on Windows runs its server in
+	"ANTIGRAVITY_WSL_DISTRO",
 	// Cline: its folder, its data, its sessions and its MCP settings file
 	"CLINE_DIR", "CLINE_DATA_DIR", "CLINE_SESSION_DATA_DIR", "CLINE_MCP_SETTINGS_PATH",
 	// Pi and its forks (OmO, Senpi), whose profile and config are apart
@@ -46,6 +50,9 @@ var Vars = []string{
 	// Raft (slock), whose agents keep their Pi sessions in its folder
 	"SLOCK_HOME",
 	"PRIME_AGENT_CODING_AGENT_DIR",
+	// the folder Feynman's .feynman goes in (getFeynmanHome in
+	// src/config/paths.ts)
+	"FEYNMAN_HOME",
 	// StepCode: config root resolution and folder overrides
 	"STEP_CODING_AGENT_DIR", "STEPCODE_CONFIG_DIR",
 	// MothX's config folder ($MOTHX_DIR/settings.json)
@@ -53,6 +60,8 @@ var Vars = []string{
 	// PenguinHarness's data root and the Project its CLI works in
 	// ($PENGUIN_HOME/$PENGUIN_PROJECT_ID/.project_config.toml)
 	"PENGUIN_HOME", "PENGUIN_PROJECT_ID",
+	// Devin CLI's sessions folder ($DEVIN_SESSIONS_DIR/cli)
+	"DEVIN_SESSIONS_DIR",
 	// omp
 	"OMP_PROFILE",
 	// Qoder's two builds, the global site's and China's
@@ -125,6 +134,9 @@ var Vars = []string{
 	// Google Cloud's credentials file and gcloud's folder, which Vertex AI's
 	// tokens are minted from (and Gemini CLI's own, on Vertex AI)
 	"GOOGLE_APPLICATION_CREDENTIALS", "CLOUDSDK_CONFIG",
+	// context-mode's data folder (~/.context-mode without it), where
+	// Library › context-mode reads its token-savings stats
+	"CONTEXT_MODE_DATA_DIR",
 }
 
 // NotPaths are the Vars that name no folder or file under the working
@@ -138,8 +150,9 @@ var NotPaths = map[string]bool{
 	"PI_CONFIG_DIR": true, "OPENCODE_DB": true,
 	"STEPCODE_CONFIG_DIR": true,
 	"BLACKPIE_ZED_BIN":    true, "BLACKPIE_ZED_PROCESS_NAMES": true,
-	"PENGUIN_PROJECT_ID": true,
-	"OPENCLAW_PROFILE":   true,
+	"PENGUIN_PROJECT_ID":  true,
+	"OPENCLAW_PROFILE":    true,
+	"AGY_LLM_GATEWAY_URL": true, "ANTIGRAVITY_WSL_DISTRO": true,
 }
 
 // ClaudeProviders are Claude Code's switches that send its requests to a

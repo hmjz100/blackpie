@@ -32,7 +32,17 @@ type QuotaWindow struct {
 	Used      float64    `json:"used"`
 	ResetsAt  *time.Time `json:"resetsAt,omitempty"`
 	ResetSecs int64      `json:"resetSecs,omitempty"`
-	Display   string     `json:"display,omitempty"`
+	// NotReadSince is set on a window of a reading kept from before (one
+	// standing in for a read that failed or was held, keepLast's, or a
+	// Claude account's kept windows) whose reset has passed since it was
+	// read: that reset. The window has started again, so its Used is 0
+	// and its ResetsAt nil, as routing goes by (resetPassed), but nothing
+	// has read it since, so what it holds now is unknown: the GUI, the
+	// menu bar, the TUI and `blackpie quota` say that, never "100% left"
+	// (shrekcg, plugins#1923: agy's held reads showed a 5 hours at 56%
+	// used as 100% left for an hour and a half).
+	NotReadSince *time.Time `json:"notReadSince,omitempty"`
+	Display      string     `json:"display,omitempty"`
 	// Text is set on a window that is its Display alone, with no share
 	// to tell: a plugin's row of what an account holds or has done
 	// (AutoClaw's 积分余额 and 每日签到, Cursor's on-demand spend, ZCode's
@@ -106,10 +116,20 @@ type QuotaWindow struct {
 	Holds *WindowHolds `json:"holds,omitempty"`
 	// HoldsWhy is, where Holds is nil on a window of an account's own card
 	// that runs out and starts again, why its whole isn't told (#2045):
-	// HoldsLow, HoldsNoClock, HoldsBeforeLog, HoldsNoneRouted or
-	// HoldsCredits. Empty where no whole is ever told (a pool, a family,
+	// HoldsLow, HoldsNoClock, HoldsBeforeLog, HoldsNoneRouted,
+	// HoldsCredits or HoldsOutside. Empty where no whole is ever told (a pool, a family,
 	// money aside, another blackpie's card).
 	HoldsWhy string `json:"holdsWhy,omitempty"`
+	// Routed is what blackpie actually routed through the account in this
+	// window up to ReadAt, filled whenever calls were seen even if Holds
+	// cannot be scaled up (HoldsLow, HoldsBeforeLog, HoldsCredits).
+	Routed *WindowRouted `json:"routed,omitempty"`
+	// Spend is the window's whole in money, from blackpie's spend against
+	// the share's fall (usage.WithWindowHolds), where Holds isn't told and
+	// the vendor gives only a share used; SpendWhy, where it was tried and
+	// isn't told, why (Spend*). Neither on any other window.
+	Spend    *WindowSpend `json:"spend,omitempty"`
+	SpendWhy string       `json:"spendWhy,omitempty"`
 	// StartsAt is when the window began (Bounds), for the GUI only
 	// (WithWindowStarts): with ResetsAt it places an even pace through the
 	// window, which the card's Pace number is measured from (fflake33).
@@ -207,6 +227,11 @@ type SubscriptionQuota struct {
 	// CheckinOff is set on such an account the user left out of its
 	// vendor's check-in (settings.CheckinOff, #1902): it isn't checked in.
 	CheckinOff bool `json:"checkinOff,omitempty"`
+	// Off is set on the card of an account its provider's list has turned
+	// off or paused (WithAccountsOff): the tray panel leaves it out, and no
+	// "All N accounts" strip counts it. Never cached, added as the page
+	// asks.
+	Off bool `json:"off,omitempty"`
 	// Kind is the card's kind as another blackpie is told it (CachedCards):
 	// subscription, plan or balance; "" here.
 	Kind string `json:"kind,omitempty"`
@@ -338,9 +363,12 @@ func SubscriptionUsage(ctx context.Context) []SubscriptionQuota {
 		}
 	}
 	c.Lock()
-	out := visibleQuotas(c.data)
+	data := c.data // replaced whole, never changed in place
 	c.Unlock()
-	return withDailyCredits(out, time.Now())
+	// not under the cache's lock: this may read the accounts, waiting for
+	// loginsMu, and an account switch holds that one while it empties this
+	// cache. Each then waited for the other, and every request with them.
+	return withDailyCredits(visibleQuotas(data), time.Now())
 }
 
 // SubscriptionUsageReading says a read of the accounts' usage is under way:
@@ -498,7 +526,7 @@ func fetchSubscriptionUsage(ctx context.Context) []SubscriptionQuota {
 	moved("grok")
 	if home, err := os.UserHomeDir(); err == nil {
 		if p, ok := codexAccount(home); ok && !hidden["codex"] {
-			if ls := accountsOf("codex"); len(ls) > 1 {
+			if ls := accountsOf("codex"); len(ls) > 1 || p.Account.standIn {
 				fetches = append(fetches, perLogin(via("codex"), ls, accountCard("codex"))...)
 			} else {
 				dir := appdir.CodexHomeIn(home)
@@ -682,7 +710,7 @@ type claudeUsageEntry struct {
 
 // windows is what e keeps as of now, partial where /usage never read it.
 func (e claudeUsageEntry) windows(now time.Time) []QuotaWindow {
-	ws := elapsed(e.ws, now)
+	ws := elapsed(e.ws, e.at, now)
 	for i := range ws {
 		ws[i].partial = !e.whole
 	}
@@ -821,6 +849,7 @@ func AskUsage() {
 		l.m[k] = e
 	}
 	l.Unlock()
+	forgetGoogleProjects("", "")
 }
 
 // claudeWindows is the allowance of the Claude account user, read by
@@ -957,7 +986,7 @@ func claudeWindows(ctx context.Context, user string, active bool) ([]QuotaWindow
 	// as of now, as a kept reading is: /usage gives a reset to the minute
 	// and can lag it, so a window it still counts full may have started
 	// again already
-	return elapsed(ws, time.Now()), nil
+	return elapsed(ws, now, time.Now()), nil
 }
 
 var (
@@ -994,12 +1023,21 @@ func spareRead(ctx context.Context) bool {
 	return b
 }
 
-// elapsed is ws as of now: a window that has reset since it was read
-// starts again from nothing.
-func elapsed(ws []QuotaWindow, now time.Time) []QuotaWindow {
+// elapsed is ws, read at read, as of now: a window whose reset has passed
+// starts again from nothing (Used 0, no reset), as routing goes by. One
+// whose reset came after read is marked NotReadSince that reset: it has
+// started again since the reading, and what it holds now is unknown, not
+// full. One whose reset had passed by read is a late reading's (Claude
+// Code's /usage gives a reset to the minute and can lag it) and is left
+// unmarked. A zero read marks every window whose reset has passed.
+func elapsed(ws []QuotaWindow, read, now time.Time) []QuotaWindow {
 	out := make([]QuotaWindow, len(ws))
 	for i, w := range ws {
 		if w.ResetsAt != nil && !now.Before(*w.ResetsAt) {
+			if read.IsZero() || w.ResetsAt.After(read) {
+				at := *w.ResetsAt
+				w.NotReadSince = &at
+			}
 			w.Used, w.ResetsAt = 0, nil
 		}
 		out[i] = w
@@ -1029,6 +1067,11 @@ func codexSubscriptionUsage(ctx context.Context, dir string) SubscriptionQuota {
 		return codexTokenRenewing(ctx, dir, stale)
 	}
 	q.Plan, q.Windows, q.Resets, q.Balance, q.Held, err = codexWindowsRenewing(ctx, token, accountID, renew)
+	if err == nil && q.Plan != "" {
+		if l, ok := codexLoginIn(dir); ok {
+			noteSavedLoginPlan("codex", l.User, q.Plan)
+		}
+	}
 	if b, _, rerr := readCodexLogin(dir, false); rerr == nil {
 		q.Until = codexUntil(b, time.Now())
 	}

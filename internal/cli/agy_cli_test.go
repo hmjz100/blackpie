@@ -41,6 +41,27 @@ func TestAgyRun(t *testing.T) {
 		return out
 	}
 
+	// blackpie-settings.json (new) passes --settings alongside --model, and leaves remote-control untouched
+	mcfg := filepath.Join(home, ".gemini", "antigravity-cli", "blackpie-settings.json")
+	os.WriteFile(mcfg, []byte(`{"model": "blackpie/deepseek/pro", "modelProvider": "gemini"}`), 0o644)
+	if _, err := runOut(t, "agy", "run", "-p", "hi"); err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(args, []string{"--settings", mcfg, "--model", "blackpie/deepseek/pro", "-p", "hi"}) {
+		t.Fatalf("agy run with blackpie-settings.json: %v", args)
+	}
+	if _, err := runOut(t, "agy", "run", "remote-control"); err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(args, []string{"remote-control"}) || !slices.Equal(envOf("GEMINI_API_KEY"), []string{"users-own"}) {
+		t.Fatalf("remote-control should pass through untouched: args=%v key=%v", args, envOf("GEMINI_API_KEY"))
+	}
+	if out, err := runOut(t, "agy", "env"); err != nil || !strings.Contains(out, "settings="+mcfg+"\n") {
+		t.Fatalf("agy env with blackpie-settings.json: %q %v", out, err)
+	}
+	os.Remove(mcfg)
+
+	// legacy settings.json wiring still works without --settings
 	os.WriteFile(settings, []byte(`{"model": "blackpie/deepseek/pro", "modelProvider": "gemini"}`), 0o644)
 	for _, c := range []struct{ in, want []string }{
 		{nil, []string{"--model", "blackpie/deepseek/pro"}},

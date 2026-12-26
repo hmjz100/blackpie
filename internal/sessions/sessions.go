@@ -229,6 +229,9 @@ type state struct {
 	MsgModel string `json:"msg_model,omitempty"`
 	MsgUse   Tokens `json:"msg_use"`
 	MsgDay   string `json:"msg_day,omitempty"`
+	// Claude Code: before a fork subagent's first prompt, where its
+	// assistant messages copy the parent's reply (fork-context-ref)
+	ForkHead bool `json:"fork_head,omitempty"`
 	// Claude Code: the uuids of the first and the last message of the
 	// file's own conversation (ccLink)
 	Root string `json:"root,omitempty"`
@@ -257,6 +260,10 @@ type state struct {
 	// agy: where its transcript was read to, and what the read carries on
 	// with
 	Agy *agyCarry `json:"agy,omitempty"`
+	// The Antigravity app: the calls it names by the vendor's response id,
+	// which a subagent's database and its parent's may both hold
+	// (antigravityUsage)
+	AntigravityCalls []agAppUsage `json:"antigravity_calls,omitempty"`
 	// dsh: where its file was read to, and its header
 	Dsh *dshCarry `json:"dsh,omitempty"`
 	// Cline: the messages file its counts were read from
@@ -374,6 +381,7 @@ func (s *state) clone() *state {
 		c.Total = &t
 	}
 	c.Convs = slices.Clone(s.Convs)
+	c.AntigravityCalls = slices.Clone(s.AntigravityCalls)
 	c.CodexSpawnNames = maps.Clone(s.CodexSpawnNames)
 	c.CodexSpawnConflicts = maps.Clone(s.CodexSpawnConflicts)
 	c.CodexAgentIDs = maps.Clone(s.CodexAgentIDs)
@@ -424,9 +432,13 @@ type fileMore struct {
 	// Alma: its database, and what tells the chat's rows changed
 	alma *almaStore
 	rev  string
-	// agy: what conversation_summaries.db says of the conversation
-	agy    *agySummary
-	editor *cursorEditorMeta
+	// agy and the Antigravity app: what conversation_summaries.db says of
+	// the conversation
+	agy *agySummary
+	// Antigravity: the file's parse without the calls an earlier
+	// conversation's database already counts, nil when it shares none
+	antigravityUsage *state
+	editor           *cursorEditorMeta
 	// wsl: the WSL distro whose home it is in
 	wsl string
 }
@@ -479,8 +491,11 @@ func byKey(files []file, keep func(*file) bool) map[string][]file {
 func ClaudeDir() string { return appdir.ClaudeDir() }
 
 // ClaudeDirs are every Claude Code folder of the user's, ClaudeDir first:
-// one Claude account is one CLAUDE_CONFIG_DIR (appdir.ClaudeHomes).
-func ClaudeDirs() []string { return appdir.ClaudeHomes() }
+// one Claude account is one CLAUDE_CONFIG_DIR (appdir.ClaudeHomes), plus any
+// user-configured SessionReads.ExtraDirs["claude"].
+func ClaudeDirs() []string {
+	return appendUniqueDirs(appdir.ClaudeHomes(), extraDirsFor("claude", isClaudeStore))
+}
 
 // claudeFiles are the Claude Code session files of every folder
 // (ClaudeDirs), a session once: the same id kept in two folders (one
@@ -706,8 +721,9 @@ func allFiles() []file {
 	// each lister asked Reads already; a file listed under another
 	// agent's name is held to that agent too
 	return allowed(distinctOf(append(callFileLists(codexFiles()), openCodeFiles(), piFiles(), raftFiles(), cindyFiles(),
-		wslFiles("pi", "raft", "omp", "kimi"), zcodeFiles(), dshFiles(), clineFiles(), ccFiles("qoder", QoderDir("qoder")), ccFiles("qoder-cn", QoderDir("qoder-cn")),
-		grokFiles(), workbuddyFiles(), codebuddyFiles(), droidFiles(), ompFiles(), cursorFiles(), hermesFiles(), almaFiles(), kimiFiles(), agyFiles())...))
+		agyFold(wslFiles("pi", "raft", "omp", "kimi", "antigravity", "agy")), zcodeFiles(), dshFiles(), clineFiles(), ccFiles("qoder", QoderDir("qoder")), ccFiles("qoder-cn", QoderDir("qoder-cn")),
+		grokFiles(), workbuddyFiles(), codebuddyFiles(), droidFiles(), ompFiles(), cursorFiles(), hermesFiles(), almaFiles(), kimiFiles(), agyFiles(), devinFiles(),
+		antigravityFiles())...)) // #2190
 }
 
 // distinctOf is lists one after another with each path kept once, the
@@ -803,7 +819,8 @@ func Dirs() []string {
 		{AlmaDir(), almaDB()},
 		{MiniMaxDir(), minimaxSessions()},
 		{KimiCodeDir(), kimiSessions()},
-		{AgyDir(), filepath.Join(AgyDir(), "brain")},
+		{AntigravityAppDir(), antigravityConversations()},
+		{AntigravityInsidersDir(), filepath.Join(AntigravityInsidersDir(), "conversations")},
 	} {
 		if _, err := os.Stat(d.sessions); err != nil {
 			continue
@@ -817,6 +834,26 @@ func Dirs() []string {
 			named = append(named, fi)
 		}
 		out = append(out, d.dir)
+	}
+	for _, d := range AgyDirs() {
+		if _, err := os.Stat(filepath.Join(d, "brain")); err != nil {
+			continue
+		}
+		if fi, err := os.Stat(d); err == nil {
+			if slices.ContainsFunc(named, func(o os.FileInfo) bool { return os.SameFile(o, fi) }) {
+				continue
+			}
+			named = append(named, fi)
+		}
+		out = append(out, d)
+	}
+	// Devin CLI's, where either of its stores is
+	for _, d := range DevinCLIDirs() {
+		if _, err := os.Stat(filepath.Join(d, "sessions.db")); err == nil {
+			out = append(out, d)
+		} else if st, err := os.Stat(filepath.Join(d, "sessions")); err == nil && st.IsDir() {
+			out = append(out, d)
+		}
 	}
 	// Cindy's Pi sessions, by their own folder: Cindy's is the app's
 	// whole data
@@ -895,7 +932,28 @@ func listCodexFiles() []file {
 }
 
 // CodexDirs are every Codex folder of the user's, CodexDir first.
-func CodexDirs() []string { return appdir.CodexHomes() }
+func CodexDirs() []string {
+	return appendUniqueDirs(appdir.CodexHomes(), extraDirsFor("codex", isCodexStore))
+}
+
+func appendUniqueDirs(base, extra []string) []string {
+	if len(extra) == 0 {
+		return base
+	}
+	out := slices.Clone(base)
+	seen := map[string]bool{}
+	for _, d := range out {
+		seen[pathKey(d)] = true
+	}
+	for _, d := range extra {
+		k := pathKey(d)
+		if !seen[k] {
+			seen[k] = true
+			out = append(out, d)
+		}
+	}
+	return out
+}
 
 // walkLinked is filepath.WalkDir over root, which can be a link to the
 // folder: the Codex CLI keeps .codex on another drive by making
@@ -1124,7 +1182,11 @@ const cacheVersion = 29
 // parseVersions is cacheVersion for one agent's parses, 0 when not listed:
 // raised, the parses of that agent's files kept by an older blackpie are read
 // again, and the rest stand.
-var parseVersions = map[string]int{}
+// claude 1: a fork subagent's copy of its parent's reply (ForkHead).
+// agy 2: each step's tokens under the model its conversation's database
+// names, and the skills it calls up.
+// antigravity 2: the first version read here; upstream's 1 had no folder.
+var parseVersions = map[string]int{"agy": 2, "antigravity": 2, "claude": 1}
 
 type cacheFile struct {
 	Version int    `json:"version"`
@@ -1335,7 +1397,7 @@ func refresh(want, all []file) {
 		if f.cold {
 			continue // in a stopped WSL distro: what was read of it stands
 		}
-		if s := parsed(f.path); s == nil || s.Size != f.size || s.Mod != f.mod.UnixNano() || (f.agent == "hermes" && (f.m().hermes == nil || f.m().rev == "" || s.DBRevision != f.m().rev)) || ((f.agent == "alma" || f.agent == "cursor" || f.agent == "agy") && s.DBRevision != f.m().rev) {
+		if s := parsed(f.path); s == nil || s.Size != f.size || s.Mod != f.mod.UnixNano() || (f.agent == "hermes" && (f.m().hermes == nil || f.m().rev == "" || s.DBRevision != f.m().rev)) || ((f.agent == "alma" || f.agent == "cursor" || f.agent == "agy" || f.agent == "antigravity") && s.DBRevision != f.m().rev) {
 			if parsing[f.path] != nil {
 				// a refresh is reading it, another or this one (a path
 				// listed twice): its last parse stands until that one is
@@ -1614,8 +1676,10 @@ func pricer() func(string) *catalog.Price {
 	}
 }
 
-// Reset forgets the kept parses, in memory only.
+// Reset forgets the kept parses, in memory only, and closes the index of
+// what was said, so a test's HOME can go.
 func Reset() {
+	ForgetSaid()
 	desktopTitles.Lock()
 	desktopTitles.names, desktopTitles.last = nil, nil
 	desktopTitles.Unlock()
@@ -1628,6 +1692,7 @@ func Reset() {
 	wslReset()
 	forgetHermesPrints()
 	forgetAgySummaries()
+	resetAgyDirs()
 	forgetBehind()
 	mu.Lock()
 	defer mu.Unlock()
@@ -1694,6 +1759,7 @@ func listing(limit, made int) ([]Session, int, bool) {
 		return slices.Clone(out), keptList.made, false
 	}
 	price, titles = keepListing(files, limit, price, titles)
+	files = antigravityUsage(files)
 	groups := byKey(files, nil)
 	latest := make(map[string]time.Time, len(groups))
 	for _, f := range files {
@@ -1816,9 +1882,12 @@ func assembleListed(fs []file, price func(string) *catalog.Price, codexTitle fun
 	s.ID = sessionID(fs)
 	s.Subs = subIDs(fs, s.ID)
 	var custom, named, first string
+	var sharedUsage bool // its calls are counted in another conversation
 	models := map[string]*Model{}
 	for _, f := range fs {
-		st := cache[f.path]
+		adjusted := f.m().antigravityUsage
+		sharedUsage = sharedUsage || adjusted != nil
+		st := cmp.Or(adjusted, cache[f.path])
 		if st == nil {
 			continue
 		}
@@ -1896,7 +1965,7 @@ func assembleListed(fs []file, price func(string) *catalog.Price, codexTitle fun
 	if s.Last.IsZero() {
 		s.Last = fs[0].mod
 	}
-	if s.Title == "" && s.Tokens.zero() {
+	if s.Title == "" && s.Tokens.zero() && !sharedUsage {
 		return s, false // nothing was said in it
 	}
 	return s, true
@@ -1919,6 +1988,8 @@ func parserFor(agent string) sessionParser {
 		return sessionParser{whole: parseHermes}
 	case "alma":
 		return sessionParser{whole: parseAlma}
+	case "devin":
+		return sessionParser{whole: parseDevin}
 	case "opencode", "zcode":
 		return sessionParser{whole: parseOpenCode}
 	case "dsh":
@@ -1933,6 +2004,8 @@ func parserFor(agent string) sessionParser {
 		return sessionParser{grow: parseDroid}
 	case "agy":
 		return sessionParser{grow: parseAgy}
+	case "antigravity":
+		return sessionParser{whole: parseAntigravity}
 	case "cursor":
 		return sessionParser{whole: parseCursor}
 	case "codex":
@@ -2549,6 +2622,22 @@ func priceOf(s settings.Settings, model string) (catalog.Price, bool) {
 			return pr, true
 		}
 	}
+	// a Claude id models.dev doesn't price under its name, at Anthropic's
+	// own price as Usage counts it (MakerPrice): what Anthropic told the
+	// user's Claude Code it costs, or a Mythos at its Fable's. PricedName
+	// above gives such an id back as it is once Claude Code has priced it,
+	// and models.dev has no entry for it: Claude Code's claude-mythos-5-2
+	// sessions were unpriced here while Usage priced their calls
+	// (shangyuan0818 on X). Only a Claude id: another maker's bare id is
+	// priced by the catalog above alone, as before.
+	for _, id := range []string{bare, dated.ReplaceAllString(bare, "")} {
+		if !strings.HasPrefix(id, "claude-") {
+			continue
+		}
+		if pr, ok := provider.MakerPrice(id); ok {
+			return pr, true
+		}
+	}
 	// Grok Build's fast variant (grok-4.7-build-fast), which only the Grok
 	// CLI names, at twice its model's price, as a Grok account's call on it
 	// is (TradingLife on Discord)
@@ -2800,6 +2889,17 @@ func get(key string) (s Session, ok, found bool) {
 		refresh(codexFiles, files)
 		identities = codexIdentitySnapshot(codexFiles)
 		taskTitles = codexSubagentTaskTitles(codexFiles)
+	} else if fs[0].agent == "antigravity" {
+		// a call two databases hold is counted in one of them, told with
+		// every one of them read (antigravityUsage)
+		var databases []file
+		for _, f := range files {
+			if f.agent == "antigravity" {
+				databases = append(databases, f)
+			}
+		}
+		refresh(databases, files)
+		fs = slices.DeleteFunc(slices.Clone(antigravityUsage(databases)), func(f file) bool { return f.key != key })
 	} else {
 		refresh(fs, files)
 	}

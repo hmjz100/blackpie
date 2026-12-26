@@ -15,6 +15,13 @@ on:
         description: 'Publish after checks (off builds artifacts only)'
         type: boolean
         default: false
+      mac_runner:
+        description: 'macOS build backend: auto (GitHub first, Codemagic fallback) or codemagic (skip GitHub Mac runners)'
+        type: choice
+        default: auto
+        options:
+          - auto
+          - codemagic
 
 permissions:
   contents: read
@@ -50,14 +57,16 @@ jobs:
 
   mac:
     needs: prepare
-    if: needs.prepare.outputs.skip != 'true'
+    if: needs.prepare.outputs.skip != 'true' && inputs.mac_runner != 'codemagic'
     env:
       VERSION: ${{ needs.prepare.outputs.version }}
     strategy:
       fail-fast: false
       matrix:
         include:
-          - os: macos-latest
+          # Cross-compile arm64 on macos-15-intel via Xcode's universal macOS
+          # SDK (Makefile sets -arch arm64) to avoid macos-latest queue stalls.
+          - os: macos-15-intel
             arch: arm64
           - os: macos-15-intel
             arch: amd64
@@ -116,7 +125,16 @@ jobs:
           echo "IDENTITY=$IDENTITY" >> $GITHUB_ENV
 
       - name: Build blackpie.app
-        run: make app VERSION="$VERSION"
+        env:
+          GOOS: darwin
+          GOARCH: ${{ matrix.arch }}
+          CGO_ENABLED: '1'
+        run: |
+          make app VERSION="$VERSION"
+          WANT_ARCH=$([ "${{ matrix.arch }}" = "arm64" ] && echo "arm64" || echo "x86_64")
+          GOT_ARCH=$(lipo -archs blackpie.app/Contents/MacOS/blackpie)
+          echo "Built blackpie binary arch: $GOT_ARCH (want: $WANT_ARCH)"
+          test "$GOT_ARCH" = "$WANT_ARCH"
 
       - name: Sign blackpie.app
         run: |
@@ -224,6 +242,63 @@ jobs:
           path: |
             blackpie-darwin-*.dmg
             blackpie-darwin-*.zip
+          if-no-files-found: error
+
+  # Automatic fallback when GitHub-hosted macOS runners time out, fail, or are
+  # explicitly bypassed (mac_runner=codemagic). Builds only the missing Darwin
+  # architecture(s) on Codemagic M2 and uploads them under the same artifact
+  # names so downstream publish and release-assets.mjs stay unchanged.
+  mac-fallback:
+    needs: [prepare, mac]
+    if: >-
+      always() &&
+      needs.prepare.result == 'success' &&
+      needs.prepare.outputs.skip != 'true' &&
+      needs.mac.result != 'success'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - name: Checkout workflow scripts
+        uses: actions/checkout@8e8c483db84b4bee98b60c0593521ed34d9990e8 # v6.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Build missing macOS artifacts via Codemagic
+        id: fallback
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_SHA: ${{ needs.prepare.outputs.sha }}
+          RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
+          CODEMAGIC_APP_ID: ${{ secrets.CODEMAGIC_APP_ID }}
+          CODEMAGIC_API_TOKEN: ${{ secrets.CODEMAGIC_API_TOKEN }}
+          CODEMAGIC_BRANCH: main
+          OUT_DIR: dist-fallback
+        run: node .github/scripts/codemagic-mac-fallback.mjs
+
+      - name: Upload fallback darwin/arm64 artifacts
+        if: steps.fallback.outputs.built_arm64 == 'true'
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        with:
+          name: build-darwin-arm64
+          path: |
+            dist-fallback/arm64/blackpie-darwin-arm64.dmg
+            dist-fallback/arm64/blackpie-darwin-arm64.zip
+          if-no-files-found: error
+
+      - name: Upload fallback darwin/amd64 artifacts
+        if: steps.fallback.outputs.built_amd64 == 'true'
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        with:
+          name: build-darwin-amd64
+          path: |
+            dist-fallback/amd64/blackpie-darwin-amd64.dmg
+            dist-fallback/amd64/blackpie-darwin-amd64.zip
           if-no-files-found: error
 
   # The terminal-only blackpie (no GUI, no cgo) and the Windows app (WebView2,
@@ -366,8 +441,187 @@ jobs:
           name: build-linux-${{ matrix.arch }}
           path: dist/blackpie-linux-${{ matrix.arch }}
           if-no-files-found: error
+
+  # The Arch packages repack what the linux and cli jobs built and started,
+  # with makepkg, so pacman's metadata is pacman's own. No official Arch image
+  # is aarch64, and none is needed: a package that compiles nothing takes its
+  # architecture from a CARCH-overridden makepkg.conf, while the binary itself
+  # came from the ARM runner.
+  arch:
+    needs: [prepare, linux, cli]
+    if: needs.prepare.outputs.skip != 'true'
+    env:
+      VERSION: ${{ needs.prepare.outputs.version }}
+    runs-on: ubuntu-22.04
+    container:
+      image: archlinux:base-devel
+
+    steps:
+      - name: Checkout blackpie source code
+        uses: actions/checkout@8e8c483db84b4bee98b60c0593521ed34d9990e8 # v6.0.1
+        with:
+          ref: ${{ needs.prepare.outputs.sha }}
+          persist-credentials: false
+
+      - name: Download the Linux app
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
+        with:
+          pattern: build-linux-*
+          path: dist
+          merge-multiple: true
+
+      - name: Download the terminal builds
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
+        with:
+          name: build-cli
+          path: dist
+
+      - name: Build the Arch packages
+        run: |
+          set -eu
+          # makepkg refuses root, and packs the package with zstd
+          pacman -Syu --noconfirm --needed zstd
+          useradd -m builder
+          chown -R builder .
+          # build pkgdir binary as-name architecture: the binary is named for
+          # the package's CARCH, not for the Go arch it was built on. Its work
+          # folder sits in dist, as makepkg's does, so nothing lands in the
+          # checkout.
+          build() {
+            work=$PWD/dist/arch/$1-$4
+            mkdir -p "$work"
+            for f in build/arch/"$1"/*; do
+              if [ -f "$f" ]; then cp "$f" "$work"/; fi
+            done
+            cp "dist/$2" "$work/$3"
+            cp LICENSE THIRD_PARTY_NOTICES "$work"/
+            if [ "$1" = blackpie-bin ]; then
+              # the app's own menu entry and icon, with the command pacman puts
+              # on PATH in place of the executable the app would write
+              sed 's|@EXE@|/usr/bin/blackpie|' internal/gui/blackpie.desktop > "$work"/blackpie.desktop
+              cp internal/gui/icon-256.png "$work"/blackpie.png
+            fi
+            sum=$(sha256sum "$work/$3" | cut -d' ' -f1)
+            sed -i -e "s|@VERSION@|$VERSION|g" -e "s|@SHA256@|$sum|g" "$work"/PKGBUILD
+            conf=/etc/makepkg.conf
+            if [ "$4" != x86_64 ]; then
+              sed -e "s|^CARCH=.*|CARCH=\"$4\"|" -e "s|^CHOST=.*|CHOST=\"$4-unknown-linux-gnu\"|" \
+                /etc/makepkg.conf > "$PWD/dist/arch/makepkg-$4.conf"
+              conf=$PWD/dist/arch/makepkg-$4.conf
+            fi
+            chown -R builder "$work"
+            su builder -c "cd '$work' && PKGDEST='$PWD/dist' makepkg --config '$conf' --nodeps --noconfirm -f"
+          }
+          for pair in amd64:x86_64 arm64:aarch64; do
+            goarch=${pair%%:*}; parch=${pair##*:}
+            build blackpie-bin "blackpie-linux-$goarch" "blackpie-linux-$parch" "$parch"
+            build blackpie-cli-bin "blackpie-cli-linux-$goarch" "blackpie-cli-linux-$parch" "$parch"
+          done
+
+      - name: Check the packages
+        run: |
+          set -eu
+          for parch in x86_64 aarch64; do
+            for pkg in blackpie-bin blackpie-cli-bin; do
+              f=dist/$pkg-$VERSION-1-$parch.pkg.tar.zst
+              pacman -Qip "$f" | grep -Eq "^Architecture *: *$parch$"
+              pacman -Qip "$f" | grep -Eq "^Version *: *$VERSION-1$"
+              bsdtar -tf "$f" | grep -qx usr/bin/blackpie
+            done
+            entry=$(bsdtar -tf "dist/blackpie-bin-$VERSION-1-$parch.pkg.tar.zst")
+            printf '%s\n' "$entry" | grep -qx usr/share/applications/blackpie.desktop
+            printf '%s\n' "$entry" | grep -qx usr/share/icons/hicolor/256x256/apps/blackpie.png
+            # the terminal build is the same command without the window: no
+            # menu entry, no icon, nothing of GTK to pull in
+            if bsdtar -tf "dist/blackpie-cli-bin-$VERSION-1-$parch.pkg.tar.zst" | grep -q '^usr/share/applications/'; then
+              echo "::error::blackpie-cli-bin carries a launcher"; exit 1
+            fi
+          done
+
+      - name: Build the pacman databases
+        run: |
+          set -eu
+          # One database per architecture: a release is a flat namespace, and
+          # a database holds one record per package name.
+          cd dist
+          for pair in x86_64:blackpie aarch64:blackpie-aarch64; do
+            parch=${pair%%:*}; repo=${pair##*:}
+            repo-add --nocolor "$repo.db.tar.zst" \
+              "blackpie-bin-$VERSION-1-$parch.pkg.tar.zst" \
+              "blackpie-cli-bin-$VERSION-1-$parch.pkg.tar.zst"
+            # pacman fetches <repo>.db, which repo-add leaves as a symlink to
+            # the archive: the release carries the file itself.
+            cp --remove-destination "$repo.db.tar.zst" "$repo.db"
+            rm -f "$repo.db.tar.zst" "$repo.files" "$repo.files.tar.zst"
+          done
+
+      - name: Check the pacman databases
+        run: |
+          set -eu
+          # pacman is the referee that matters: it asks the Server for
+          # <repo>.db and takes the version, architecture and file name from
+          # it. This configuration holds this repository alone, so -S's
+          # dependency resolution has nothing to satisfy blackpie-bin's gtk3 and
+          # webkit2gtk-4.1 from, and a plain -Sp would fail before printing:
+          # -dd skips those checks, which leave the URL to check intact.
+          for pair in x86_64:blackpie aarch64:blackpie-aarch64; do
+            parch=${pair%%:*}; repo=${pair##*:}
+            work=$(mktemp -d)
+            mkdir -p "$work/db" "$work/cache"
+            conf=$work/pacman.conf
+            printf '%s\n' '[options]' "Architecture = $parch" 'SigLevel = Never' \
+              '' "[$repo]" "Server = file://$PWD/dist" > "$conf"
+            pacman -Sy --noconfirm --dbpath "$work/db" --cachedir "$work/cache" \
+              --config "$conf"
+            for pkg in blackpie-bin blackpie-cli-bin; do
+              info=$(pacman -Si --dbpath "$work/db" --config "$conf" "$pkg")
+              for pattern in "^Version *: *$VERSION-1$" "^Architecture *: *$parch$"; do
+                if ! printf '%s\n' "$info" | grep -Eq "$pattern"; then
+                  printf '%s\n' "$info"
+                  echo "::error::$pkg in $repo.db does not match $pattern"; exit 1
+                fi
+              done
+              want="file://$PWD/dist/$pkg-$VERSION-1-$parch.pkg.tar.zst"
+              # -Sp prints the package's URL, %l, unless told otherwise
+              got=$(pacman -Spdd --dbpath "$work/db" --cachedir "$work/cache" \
+                --config "$conf" "$pkg")
+              if [ "$got" != "$want" ]; then
+                echo "::error::$pkg resolves to $got, not $want"; exit 1
+              fi
+            done
+          done
+
+      - name: Upload the packages
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        with:
+          name: build-arch
+          path: |
+            dist/blackpie-bin-*.pkg.tar.zst
+            dist/blackpie-cli-bin-*.pkg.tar.zst
+          if-no-files-found: error
+
+      # Not part of build-arch: the release's file set is asserted to be the
+      # 19 builds, and release-assets.mjs writes the checksums from them.
+      - name: Upload the pacman databases
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        with:
+          name: pacman-db
+          path: |
+            dist/blackpie.db
+            dist/blackpie-aarch64.db
+          if-no-files-found: error
+
   publish:
-    needs: [prepare, mac, cli, windows-check, linux]
+    needs: [prepare, mac, mac-fallback, cli, windows-check, linux, arch]
+    if: >-
+      always() &&
+      needs.prepare.result == 'success' &&
+      needs.prepare.outputs.skip != 'true' &&
+      needs.cli.result == 'success' &&
+      needs.windows-check.result == 'success' &&
+      needs.linux.result == 'success' &&
+      needs.arch.result == 'success' &&
+      (needs.mac.result == 'success' || needs.mac-fallback.result == 'success')
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -384,12 +638,21 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 22
+      # Every build artifact, not every artifact: the pacman databases come
+      # on their own below, after the 19-build file set is verified.
       - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
         with:
+          pattern: build-*
           path: dist
           merge-multiple: true
       - name: Verify complete assets and generate checksums
         run: node .github/scripts/release-assets.mjs
+      # After the 19-build assertion above, which the databases would fail.
+      - name: Download the pacman databases
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
+        with:
+          name: pacman-db
+          path: dist
       - name: Generate bilingual release notes
         env:
           DEEPSEEK_API_KEY: ${{ secrets.DEEPSEEK_API_KEY }}

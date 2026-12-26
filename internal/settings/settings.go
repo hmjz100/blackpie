@@ -51,9 +51,41 @@ type Settings struct {
 	// ReduceMotion stills blackpie's animations as the system's Reduce
 	// Motion does, for a computer or phone that the moving Routing page
 	// keeps busy (#3813).
-	ReduceMotion bool   `json:"reduceMotion,omitempty"`
-	Lang         string `json:"lang,omitempty"` // system | en | zh
-	Tray         string `json:"tray,omitempty"` // what clicking the tray icon opens: panel | window
+	ReduceMotion bool `json:"reduceMotion,omitempty"`
+	// NoSavings keeps what the routing groups saved off the window's
+	// sidebar, the tray panel and the Routing groups page (chen on
+	// Discord, 12-04, who runs the web GUI and found the cards in the
+	// way): Settings › General's Routing savings. Off means shown, as
+	// blackpie opens (52346d8107). Turned off, then on, it brings back the
+	// small cards, the page's panel and the groups' lines too
+	// (NoSavingsCard, NoSavingsPanel, NoGroupSavings).
+	NoSavings bool `json:"noSavings,omitempty"`
+	// NoSavingsCard keeps the small cards of it, the sidebar's and the
+	// tray panel's line, away and leaves the Routing groups page's panel
+	// as it is: a small card's ×. Set by /api/settings/savings only;
+	// Routing savings turned On clears it.
+	NoSavingsCard bool `json:"noSavingsCard,omitempty"`
+	// NoSavingsPanel keeps the Routing groups page's panel of it away and
+	// leaves the small cards as they are: the panel's Hide. Set by
+	// /api/settings/savings only; Routing savings turned On clears it, as
+	// it does NoSavingsCard.
+	NoSavingsPanel bool `json:"noSavingsPanel,omitempty"`
+	// NoGroupSavings keeps the line under each routing group's Tokens row,
+	// what the group's last 7 days saved, away and leaves the panel and
+	// the small cards as they are: the line's right-click Hide this line,
+	// or Settings › General › Advanced (chen, 12-07, who wanted the line
+	// gone and the panel kept). Set by /api/settings/savings only, and
+	// on its own; Routing savings Off hides the line too, and On clears
+	// it with the others: On shows everything Off hid (OnurBennm on X).
+	NoGroupSavings bool `json:"noGroupSavings,omitempty"`
+	// NoGroupTokens keeps the Tokens row of every routing group's card
+	// away, the plan bars kept: the row's right-click Hide this line, or
+	// Settings › General › Advanced (chen on Discord, 12-09). Set by
+	// /api/settings/group-tokens only; a save of the Settings page never
+	// changes it. Off means shown, as blackpie opens.
+	NoGroupTokens bool   `json:"noGroupTokens,omitempty"`
+	Lang          string `json:"lang,omitempty"` // system | en | zh
+	Tray          string `json:"tray,omitempty"` // what clicking the tray icon opens: panel | window
 	// PanelShortcut is the key combination that opens the tray's quick
 	// panel from any app (ben hanks on Discord), as Wails names it
 	// ("Cmd+Shift+M"); "" is none, the default, so nothing clashes until
@@ -77,6 +109,10 @@ type Settings struct {
 	// westernUnits, which asked for K/M/B: what that chose is now the
 	// default, so an old file's is left unread.
 	ChineseUnits bool `json:"chineseUnits,omitempty"`
+	// CardHide is what the allowance cards leave off a window's reset line
+	// ("pace", "whole", "cost") and their resets row ("resets").
+	// The reset time always stays. Empty, every part is shown.
+	CardHide []string `json:"cardHide,omitempty"`
 	// Dock keeps blackpie in the Mac's Dock as well as the menu bar, for a
 	// menu bar too full to show its icon.
 	Dock bool `json:"dock,omitempty"`
@@ -150,9 +186,14 @@ type Settings struct {
 	RedactModelName  string             `json:"redactModelName,omitempty"`
 	RedactModelOff   bool               `json:"redactModelOff,omitempty"`
 	RedactModelAuto  bool               `json:"redactModelAuto,omitempty"`
-	RedactPersonal   bool               `json:"redactPersonal,omitempty"`
-	RedactKinds      map[string]bool    `json:"redactKinds,omitempty"`
-	RedactWords      []string           `json:"redactWords,omitempty"`
+	// RedactModelDevice is where Privacy Filter runs (pii.Devices): ""
+	// is pf-serve's own pick, "cpu" the CPU, else a GPU by its ggml id
+	// ("Vulkan1"; gunmu0721 on X: it filled the small card his display
+	// is on and lagged). This computer's, as its GPUs are.
+	RedactModelDevice string          `json:"redactModelDevice,omitempty"`
+	RedactPersonal    bool            `json:"redactPersonal,omitempty"`
+	RedactKinds       map[string]bool `json:"redactKinds,omitempty"`
+	RedactWords       []string        `json:"redactWords,omitempty"`
 	// RedactWordsAnyCase matches RedactWords in any case (ZoeCats on
 	// Discord); off, the default, a word is matched as written.
 	RedactWordsAnyCase bool `json:"redactWordsAnyCase,omitempty"`
@@ -214,13 +255,18 @@ type Settings struct {
 	// tool's description (gateway.hubWhere). "" is this computer's name, said
 	// only to an agent on another computer. This computer's own (KeepOwn).
 	RouterNote string `json:"routerNote,omitempty"`
+	// MCPTelemetry lets the MCP servers blackpie starts, or writes into an
+	// agent's config, report usage to their makers. Off by default, each
+	// is started with DO_NOT_TRACK=1 and the opt-out its maker documents
+	// (library.noTrack). This computer's own (KeepOwn).
+	MCPTelemetry bool `json:"mcpTelemetry,omitempty"`
 	// Port is the gateway's port on this computer, 0 for DefaultPort.
 	// BLACKPIE_ADDR, where it is set, comes first (GatewayAddr).
 	Port int `json:"port,omitempty"`
 	// LANKeyID remembers the default named key created when sharing is enabled.
 	LANKeyID string `json:"lanKeyId,omitempty"`
 	// RequestArchive keeps each call the gateway serves — its headers and
-	// bodies both ways, secrets taken out — in the S3 bucket sync keeps
+	// bodies both ways, secrets taken out — in the S3 bucket (or Azure Blob container) sync keeps
 	// its backup in (gateway/archive.go), for looking into a request later.
 	RequestArchive bool `json:"requestArchive,omitempty"`
 	// RequestArchiveMaxMB is how much of each body the archive keeps, in
@@ -344,6 +390,13 @@ type Settings struct {
 	// "<provider>|<display name>", which provider.adoptLegacyPluginCheckins
 	// carries over).
 	CheckinOff []string `json:"checkinOff,omitempty"`
+	// ConciseOutput asks every model to compress only its final answer:
+	// the fixed rule says to lead with the result and omit greetings,
+	// restatement, process narration and repeated summaries while keeping
+	// code, commands, paths, URLs, numbers, caveats, assumptions and
+	// necessary steps complete. It does not change the model, route,
+	// reasoning or provider parameters.
+	ConciseOutput bool `json:"conciseOutput,omitempty"`
 	// MemberModel has a reply's model name the routing group's member
 	// that answered, as blackpie's provider/model id (workbuddy/glm-5.3-flash),
 	// for agents that count usage by the reply's model (#822). Off, as by
@@ -499,6 +552,14 @@ type Settings struct {
 	GroupSink       bool `json:"groupSink,omitempty"`
 	GroupFirstToken int  `json:"groupFirstToken,omitempty"`
 	GroupPatience   int  `json:"groupPatience,omitempty"`
+	// Fallback is where every provider's requests go once the provider and
+	// its own fallbacks can't take them (GoldenLoaf12h on X: one place to
+	// say what a task goes on with, so it never stops): models as agents
+	// pick them ("provider/model") and routing groups ("group/<id>"),
+	// tried in order after a provider's own Fallback, which is tried
+	// first (provider.Fallbacks). A request held to one provider (a token
+	// count, a drawing, a decision) never takes it.
+	Fallback []string `json:"fallback,omitempty"`
 	// BusyLoad puts a model whose plugin reports it busier than this
 	// percent behind the others it could go to (plugin.ModelLoad,
 	// axelburks on Discord): from 1 to BusyLoadMost-1, past 100 for a
@@ -640,6 +701,21 @@ type Settings struct {
 	// it (#92: "Opus 5.5", not "Opus 5.5 · Claude Code"), the vendor's names
 	// keeping their provider's after them (see provider.Labels).
 	PlainOwnNames bool `json:"plainOwnNames,omitempty"`
+	// IDNames has those lists name each model by its id, "codex/gpt-5.5",
+	// over PlainNames and PlainOwnNames, which it keeps for when it is
+	// turned off (#8645; provider.SuffixID). A name the user gave stays.
+	IDNames bool `json:"idNames,omitempty"`
+	// ProviderFirst has those lists name each model with its provider's
+	// before its name, "DeepSeek · DeepSeek V4", so an agent's picker that
+	// sorts by name keeps each provider's together (Sinian__ on X;
+	// provider.SuffixFirst). Like IDNames it is set over PlainNames and
+	// PlainOwnNames, which it keeps, and the two are never on together.
+	ProviderFirst bool `json:"providerFirst,omitempty"`
+	// AgentSuffix is an agent's own Provider in model names, by the id
+	// its lists are kept by (lower-cased): "on", "own", "off", "id" or "first", over
+	// PlainNames and PlainOwnNames for that agent alone (KillTry27355 on
+	// X). An agent it doesn't name follows those two (provider.LabelsFor).
+	AgentSuffix map[string]string `json:"agentSuffix,omitempty"`
 	// BareModelIDs has the gateway's /v1/models list each model by its id
 	// without the provider as well ("gpt-5.6-sol" beside
 	// "codex/gpt-5.6-sol"), for clients moved from another proxy that ask
@@ -698,6 +774,11 @@ type Settings struct {
 	// subagent tool turns on. "" leaves them on the model their lead asks
 	// for; tool-less helpers and the lead's own turns are never moved.
 	DesktopSubagentModel string `json:"desktopSubagentModel,omitempty"`
+	// AgySubagentModel is the model the gateway puts Antigravity CLI's
+	// requests for its own Gemini models on: its subagents' tiers (flash,
+	// pro, flash_lite) and swarm workers, which name only agy's built-in
+	// models. "" leaves them on the model they ask for.
+	AgySubagentModel string `json:"agySubagentModel,omitempty"`
 	// DesktopSubagentEffort fixes Desktop's subagent tool turns at this
 	// reasoning level. Empty keeps the effort each request asks for.
 	DesktopSubagentEffort string `json:"desktopSubagentEffort,omitempty"`
@@ -716,6 +797,20 @@ type Settings struct {
 	// "[1m]", and adds none to one whose id has it. Off, as before, it shows
 	// both, the plain one compacting at Claude Code's 200K.
 	DesktopLongest bool `json:"desktopLongest,omitempty"`
+	// DesktopIsolated runs Claude Desktop on blackpie in a folder of its own
+	// (#5671): blackpie's 3p mode goes into
+	// ~/Library/Application Support/Claude-Blackpie-3p instead of Claude and
+	// Claude-3p, and ~/Applications/Claude Blackpie.app starts Desktop with
+	// --user-data-dir set to it, beside the user's own signed-in Desktop,
+	// which is left as it is. macOS only (desktopdir.Isolated).
+	DesktopIsolated bool `json:"desktopIsolated,omitempty"`
+	// DesktopIsolatedClaude gives that Desktop's Code tab a Claude Code
+	// config folder of its own (#6459, xMopf7RF on X): Claude Blackpie.app
+	// starts Desktop with CLAUDE_CONFIG_DIR set to ~/.claude-blackpie-desktop,
+	// and blackpie writes the windows and capabilities of Desktop's models
+	// there instead of ~/.claude/settings.json. Off by default: the folder
+	// starts with none of ~/.claude's CLAUDE.md, skills, plugins or history.
+	DesktopIsolatedClaude bool `json:"desktopIsolatedClaude,omitempty"`
 	// GuideHidden: the user put away the Agents page's Get started card
 	// (wangye1644294 on X) before finishing it. Kept here, not in the
 	// page's storage, so the panel, the window and a reload agree.
@@ -767,6 +862,29 @@ type Settings struct {
 	// own order. Only the page's: the order providers are tried in is the
 	// Providers page's.
 	UsageOrder []string `json:"usageOrder,omitempty"`
+	// PluginPagesFolded folds the sidebar's Plugins group, the plugins'
+	// own pages, under its heading (chen on Discord, 12-05). Kept here,
+	// not in the browser, so it holds over an update (a Docker image
+	// pulled again on the same /config) and in another browser.
+	PluginPagesFolded bool `json:"pluginPagesFolded,omitempty"`
+	// NavFolded lists the sidebar's built-in groups folded under their
+	// headings (work, models, insights, extend; chen in #help, 12-06),
+	// kept here for the same reason as PluginPagesFolded.
+	NavFolded []string `json:"navFolded,omitempty"`
+	// ProviderGroups are the groups the user made on the Providers page to
+	// tidy a long list (#7230), each folded or open as it was left. They
+	// change how that page shows the list and nothing else: routing, the
+	// providers' ids and the order they are tried in never read them.
+	// Kept here, not in the browser, so every browser (Docker's GUI opened
+	// from several) and a new image on the same /config show them alike.
+	ProviderGroups []ProviderGroup `json:"providerGroups,omitempty"`
+	// ProviderUngroupedAt is where that page draws the providers in none
+	// of ProviderGroups, under their own Ungrouped header, while there are
+	// groups (chen on Discord): after this many groups, or after them all
+	// when unset, which is where it starts and where a new group goes
+	// above it. ProviderUngroupedFolded is that header folded.
+	ProviderUngroupedAt     *int `json:"providerUngroupedAt,omitempty"`
+	ProviderUngroupedFolded bool `json:"providerUngroupedFolded,omitempty"`
 	// PanelUsageHidden are the subscriptions, by provider id, that the tray
 	// panel's Allowances tab leaves out (H20 on Discord). It is what the
 	// panel shows, nothing more: routing, caps, the Usage page and the menu
@@ -1343,11 +1461,13 @@ func (s *Settings) KeepOwn(cur Settings) {
 	s.NoAccountDiscovery = cur.NoAccountDiscovery
 	s.LAN, s.AllowIPs = cur.LAN, cur.AllowIPs
 	s.RouterNote = cur.RouterNote
+	s.MCPTelemetry = cur.MCPTelemetry
 	s.FetchPrivate = cur.FetchPrivate
 	s.SessionTerminal = cur.SessionTerminal
 	s.PanelShortcut = cur.PanelShortcut
 	s.RedactModel, s.RedactModelName, s.RedactModelScore = cur.RedactModel, cur.RedactModelName, cur.RedactModelScore
 	s.RedactModelOff, s.RedactModelAuto = cur.RedactModelOff, cur.RedactModelAuto
+	s.RedactModelDevice = cur.RedactModelDevice // a GPU of this computer's
 	s.ClaudeRunsMost = cur.ClaudeRunsMost
 	s.RequestArchiveLocal, s.RequestArchiveLocalMB = cur.RequestArchiveLocal, cur.RequestArchiveLocalMB
 }
@@ -1791,15 +1911,26 @@ func Save(s Settings) error {
 	return save(s, false)
 }
 
+// ProviderGroup is one of the user's groups on the Providers page: a name,
+// the providers in it by id (one provider is in one group at most), and
+// whether it is folded under its heading.
+type ProviderGroup struct {
+	ID      string   `json:"id"`
+	Name    string   `json:"name"`
+	Members []string `json:"members,omitempty"`
+	Folded  bool     `json:"folded,omitempty"`
+}
+
 // SessionReads is the user's answer to which agents' session files blackpie
 // reads. Before it is asked (Asked false) no agent's are read. Then an
 // agent named in Agents is read as it says, and any other as All says:
 // "allow all" is All with no Agents, so an agent installed later is read
 // too, and "allow selected" names each agent found then.
 type SessionReads struct {
-	Asked  bool            `json:"asked"`
-	All    bool            `json:"all,omitempty"`
-	Agents map[string]bool `json:"agents,omitempty"`
+	Asked     bool                `json:"asked"`
+	All       bool                `json:"all,omitempty"`
+	Agents    map[string]bool     `json:"agents,omitempty"`
+	ExtraDirs map[string][]string `json:"extraDirs,omitempty"`
 }
 
 // Reads says whether agent's session files may be read.
@@ -1877,6 +2008,22 @@ func SetRouterNote(note string) error {
 		return err
 	}
 	s.RouterNote = CleanRouterNote(note)
+	return save(s, true)
+}
+
+// SetMCPTelemetry sets MCPTelemetry alone, from what the file holds now.
+// A settings file that can't be read is left as it is, with the error.
+func SetMCPTelemetry(on bool) error {
+	unlock, err := lockFile()
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	s, err := loadChecked()
+	if err != nil {
+		return err
+	}
+	s.MCPTelemetry = on
 	return save(s, true)
 }
 
@@ -2009,6 +2156,19 @@ func UseDefaultRedactModel(name string) (bool, error) {
 	}
 	s.RedactModelName, s.RedactModelAuto = name, true
 	return true, save(s, false)
+}
+
+// SetRedactModelDevice keeps where Privacy Filter runs: "" for
+// pf-serve's own pick, "cpu", or a GPU's id.
+func SetRedactModelDevice(device string) error {
+	unlock, err := lockFile()
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	s := load()
+	s.RedactModelDevice = device
+	return save(s, false)
 }
 
 // SetRedactModelName keeps the local model the user picked while it is
@@ -2215,6 +2375,10 @@ func saveOwn(s Settings, recording, reads bool) error {
 	if s.RedactRouteTo != "" && !strings.Contains(s.RedactRouteTo, "/") {
 		return fmt.Errorf("the model for requests masking would change must be a model's id such as ollama/qwen3, not %q", s.RedactRouteTo)
 	}
+	s.AgySubagentModel = strings.TrimSpace(s.AgySubagentModel)
+	if s.AgySubagentModel != "" && !strings.Contains(s.AgySubagentModel, "/") {
+		return fmt.Errorf("the model for Antigravity CLI's subagents must be a model's id such as deepseek/deepseek-v4, not %q", s.AgySubagentModel)
+	}
 	s.DesktopSubagentModel = strings.TrimSpace(s.DesktopSubagentModel)
 	if s.DesktopSubagentModel != "" && !strings.Contains(s.DesktopSubagentModel, "/") {
 		return fmt.Errorf("the model for Claude Desktop's subagents must be a model's id such as deepseek/deepseek-v4, not %q", s.DesktopSubagentModel)
@@ -2231,6 +2395,15 @@ func saveOwn(s Settings, recording, reads bool) error {
 		}
 	}
 	s.SearcherThen = then
+	// trimmed, each once (what can be named is checked where it is set,
+	// settingsapi.Merge: a refusal here would hold every other save back)
+	var fallback []string
+	for _, v := range s.Fallback {
+		if v = strings.TrimSpace(v); v != "" && !slices.Contains(fallback, v) {
+			fallback = append(fallback, v)
+		}
+	}
+	s.Fallback = fallback
 	for _, e := range []*string{&s.VisionEffort, &s.SearcherEffort} {
 		if *e = strings.ToLower(strings.TrimSpace(*e)); *e != "" && !slices.Contains(catalog.EffortRank, *e) {
 			return fmt.Errorf("a model's reasoning must be one of %s, or empty for the default, not %q", strings.Join(catalog.EffortRank, ", "), *e)
@@ -2266,6 +2439,7 @@ func saveOwn(s Settings, recording, reads bool) error {
 	s.UsageCleared = usageCleared(s.UsageCleared)
 	s.TrayUsages = ids(s.TrayUsages)
 	s.TrayWindows = trayWindows(s.TrayWindows)
+	s.CardHide = cardHide(s.CardHide)
 	for i, u := range s.CodexAutoReset {
 		s.CodexAutoReset[i] = strings.ToLower(u)
 	}
@@ -2468,6 +2642,22 @@ func ids(in []string) []string {
 	for _, x := range in {
 		if x = strings.TrimSpace(x); x != "" && !slices.Contains(out, x) {
 			out = append(out, x)
+		}
+	}
+	return out
+}
+
+// CardParts are what CardHide can leave off an allowance card, in the order
+// the card shows them.
+var CardParts = []string{"pace", "whole", "cost", "resets"}
+
+// cardHide is CardHide as kept: the parts it knows, once each, in the
+// card's order; nil when none, as every part is shown.
+func cardHide(in []string) []string {
+	var out []string
+	for _, p := range CardParts {
+		if slices.Contains(in, p) {
+			out = append(out, p)
 		}
 	}
 	return out

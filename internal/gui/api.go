@@ -232,6 +232,9 @@ type agentJSON struct {
 	// what it read before blackpie's last change, for the row's Restart
 	// (agent.AppBehind)
 	AppRestart *agent.AppRun `json:"appRestart,omitempty"`
+	// Isolated: Claude Desktop's Claude Blackpie app (#5671), only where it
+	// can be (macOS): whether it is on, and the app
+	Isolated *agent.DesktopIsolated `json:"isolated,omitempty"`
 	// Joined: connected with its own models still in its list (Codex
 	// signed in with ChatGPT, agent.Agent.Join)
 	Joined bool `json:"joined,omitempty"`
@@ -242,6 +245,9 @@ type agentJSON struct {
 	// Failover: not connected, yet its requests go through blackpie for
 	// account failover alone (agent.Agent.FailingOver, #1385)
 	Failover bool `json:"failover,omitempty"`
+	// Through: not connected, yet on blackpie through the app it names,
+	// whose gateway it reads (agent.Agent.ThroughApp: agy and Antigravity)
+	Through string `json:"through,omitempty"`
 	// CLIMissing: its settings are here, its CLI isn't (#843), which
 	// the row says with none of its settings offered (#2177), and Install
 	// another agent offers it again where blackpie knows how
@@ -780,7 +786,10 @@ func settingsState() settingsJSON {
 	s.CheckinAccounts = provider.CheckinAccounts()
 	s.VisionAuto, s.VisionModels, s.VisionMissing = gateway.AutoVision(), []modelRef{}, gateway.VisionMissing()
 	s.VisionEfforts, s.VisionEffortNow = gateway.VisionEfforts(), gateway.VisionEffortNow()
-	for _, e := range provider.Served() {
+	// the pickers below offer each provider's models the newest first
+	// (elis_pina on X)
+	newest := provider.NewestFirst(provider.Served())
+	for _, e := range newest {
 		if e.Images && (e.ImageInput == nil || *e.ImageInput) && (e.Group != "" || e.Provider.Ready()) {
 			m := modelRef{ID: e.ID, Name: e.Name, Provider: e.Provider.ID, PName: e.Provider.Name, Icon: e.Provider.Icon}
 			if e.Group != "" {
@@ -803,7 +812,7 @@ func settingsState() settingsJSON {
 		}
 		s.DisabledHits[pat] = provider.DisabledHits(pat)
 	}
-	for _, e := range provider.Served() {
+	for _, e := range newest {
 		if e.Group != "" || e.Provider.Ready() && !e.Provider.DecideOnly() {
 			m := modelRef{ID: e.ID, Name: e.Name, Provider: e.Provider.ID, PName: e.Provider.Name, Icon: e.Provider.Icon}
 			if e.Group != "" {
@@ -823,7 +832,7 @@ func settingsState() settingsJSON {
 		}
 		// those unticked in its editor left out, but the one picked here
 		// (321sssrt on X): a hidden pick still draws, and shows as picked
-		for _, m := range gateway.Drawers(p) {
+		for _, m := range catalog.NewestFirst(gateway.Drawers(p)) {
 			if p.DrawerHidden(m.ID) && gateway.ListedDrawer(s.ImageGen) != p.ID+"/"+m.ID {
 				continue
 			}
@@ -882,6 +891,45 @@ func registerAssetTypes() {
 	}
 }
 
+type cachedAsset struct {
+	etag string
+	v    string
+	body []byte // populated for versioned "/" index.html only
+}
+
+var staticAssetCache sync.Map // cache key -> cachedAsset
+
+func staticAssetMeta(name string, versioned bool) (cachedAsset, bool) {
+	key := name
+	if versioned {
+		key = "\x00/"
+	}
+	if staticAssetsImmutable {
+		if v, ok := staticAssetCache.Load(key); ok {
+			return v.(cachedAsset), true
+		}
+	}
+	b, err := fs.ReadFile(staticFS(), name)
+	if err != nil {
+		return cachedAsset{}, false
+	}
+	var body []byte
+	if versioned {
+		b = versionedPage(b)
+		body = b
+	}
+	sum := sha256.Sum256(b)
+	meta := cachedAsset{
+		etag: `"` + hex.EncodeToString(sum[:12]) + `"`,
+		v:    hex.EncodeToString(sum[:6]),
+		body: body,
+	}
+	if staticAssetsImmutable {
+		staticAssetCache.Store(key, meta)
+	}
+	return meta, true
+}
+
 // revalidated serves the page's own files to be asked for again each time,
 // by their content's hash: an embedded file has no date, so they went out
 // with nothing to check them by, and a cache in front of `blackpie web` (a
@@ -903,28 +951,24 @@ func revalidated(next http.Handler) http.Handler {
 		if name == "" {
 			name = "index.html"
 		}
-		b, err := fs.ReadFile(staticFS(), name)
-		if err != nil {
+		meta, ok := staticAssetMeta(name, r.URL.Path == "/")
+		if !ok {
 			next.ServeHTTP(rw, r)
 			return
 		}
-		if r.URL.Path == "/" {
-			b = versionedPage(b)
-		}
-		sum := sha256.Sum256(b)
-		rw.Header().Set("ETag", `"`+hex.EncodeToString(sum[:12])+`"`)
+		rw.Header().Set("ETag", meta.etag)
 		rw.Header().Set("Cache-Control", "no-cache")
 		// a file asked for by the address the page names it by, its
 		// content's hash, is the same at that address for good: a browser
 		// keeps it and doesn't ask again, which a slow link to `blackpie web`
 		// feels at every load (akic404 on Discord). Another version's hash,
 		// or none, is asked for again as before.
-		if v := r.URL.Query().Get("v"); v != "" && v == hex.EncodeToString(sum[:6]) {
+		if v := r.URL.Query().Get("v"); v != "" && v == meta.v {
 			rw.Header().Set("Cache-Control", "max-age=31536000, immutable")
 		}
 		if r.URL.Path == "/" {
 			rw.Header().Set("Content-Type", "text/html; charset=utf-8")
-			http.ServeContent(rw, r, "index.html", time.Time{}, bytes.NewReader(b))
+			http.ServeContent(rw, r, "index.html", time.Time{}, bytes.NewReader(meta.body))
 			return
 		}
 		next.ServeHTTP(rw, r)
@@ -941,12 +985,11 @@ var pageFile = lazyre.New(`(src|href)="([A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)*\.(?
 func versionedPage(page []byte) []byte {
 	return pageFile.ReplaceAllFunc(page, func(m []byte) []byte {
 		g := pageFile.FindSubmatch(m)
-		b, err := fs.ReadFile(staticFS(), string(g[2]))
-		if err != nil {
+		meta, ok := staticAssetMeta(string(g[2]), false)
+		if !ok {
 			return m
 		}
-		sum := sha256.Sum256(b)
-		return []byte(fmt.Sprintf(`%s="%s?v=%s"`, g[1], g[2], hex.EncodeToString(sum[:6])))
+		return []byte(fmt.Sprintf(`%s="%s?v=%s"`, g[1], g[2], meta.v))
 	})
 }
 
@@ -979,6 +1022,21 @@ func Handler(w Windows, gw *gateway.Server) http.Handler {
 		}
 		if s.ReduceMotion {
 			boot["reduceMotion"] = true
+		}
+		if s.NoSavings {
+			boot["noSavings"] = true
+		}
+		if s.NoSavingsCard {
+			boot["noSavingsCard"] = true
+		}
+		if s.NoSavingsPanel {
+			boot["noSavingsPanel"] = true
+		}
+		if s.NoGroupSavings {
+			boot["noGroupSavings"] = true
+		}
+		if s.NoGroupTokens {
+			boot["noGroupTokens"] = true
 		}
 		// a browser tab keeps its own font choice (fonts.js)
 		if !isWeb(w) {
@@ -1025,6 +1083,11 @@ func Handler(w Windows, gw *gateway.Server) http.Handler {
 		// on Omarchy the page takes its theme's look before it paints
 		if th, ok := omarchyTheme(); ok {
 			boot["omarchy"] = th
+		}
+		// and the sidebar's groups folded, Plugins' among them, so their
+		// pages are away from the first paint (layout.js)
+		if f := navFolded(s); len(f) > 0 {
+			boot["navFolded"] = f
 		}
 		b, _ := json.Marshal(boot)
 		rw.Header().Set("Content-Type", "text/javascript; charset=utf-8")
@@ -1164,6 +1227,36 @@ func Handler(w Windows, gw *gateway.Server) http.Handler {
 	})
 	// quits the agent's desktop app and opens it again, so it reads what
 	// blackpie wrote: the row's Restart, after the user said yes to it
+	// Claude Desktop's Claude Blackpie app on or off (#5671): the app made or
+	// taken away, and a Desktop on blackpie moved into its folder or back
+	mux.HandleFunc("POST /api/settings/desktop-isolated", func(rw http.ResponseWriter, r *http.Request) {
+		var in struct{ On bool }
+		if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
+			fail(rw, err)
+			return
+		}
+		home, _ := os.UserHomeDir()
+		if _, err := agent.SetDesktopIsolated(home, in.On); err != nil {
+			fail(rw, err)
+			return
+		}
+		writeJSON(rw, state())
+	})
+	// its Code tab's Claude Code on a folder of its own, or back on
+	// ~/.claude (#6459): the app made again with the folder or without
+	mux.HandleFunc("POST /api/settings/desktop-isolated-claude", func(rw http.ResponseWriter, r *http.Request) {
+		var in struct{ On bool }
+		if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
+			fail(rw, err)
+			return
+		}
+		home, _ := os.UserHomeDir()
+		if err := agent.SetDesktopIsolatedClaude(home, in.On); err != nil {
+			fail(rw, err)
+			return
+		}
+		writeJSON(rw, state())
+	})
 	mux.HandleFunc("POST /api/agents/restart/{id}", func(rw http.ResponseWriter, r *http.Request) {
 		a, err := agent.Find(r.PathValue("id"))
 		if err != nil {
@@ -1259,7 +1352,8 @@ func Handler(w Windows, gw *gateway.Server) http.Handler {
 			c, err = a.ConnectHow()
 			how = &c
 		case "disconnect":
-			err = a.Disconnect()
+			// the user's own: what blackpie made for it goes too (Leave)
+			err = a.Leave()
 		default:
 			http.NotFound(rw, r)
 			return
@@ -1332,6 +1426,7 @@ func Handler(w Windows, gw *gateway.Server) http.Handler {
 		writeJSON(rw, state())
 	})
 	providerRoutes(mux, w)
+	providerGroupRoutes(mux)
 	importRoutes(mux)
 	usageRoutes(mux, w)
 	callerKeyRoutes(mux)
@@ -1395,6 +1490,28 @@ func Handler(w Windows, gw *gateway.Server) http.Handler {
 		// empty list clears them
 		if in.SearcherThen == nil {
 			in.SearcherThen = cur.SearcherThen
+		}
+		// the fallbacks every provider goes on to, set in their own row: kept
+		// when a save doesn't send them, cleared by an empty list; one added
+		// must be a model or routing group blackpie routes to now
+		if in.Fallback == nil {
+			in.Fallback = cur.Fallback
+		}
+		for _, v := range in.Fallback {
+			if v = strings.TrimSpace(v); v == "" || slices.Contains(cur.Fallback, v) {
+				continue
+			}
+			if !strings.Contains(v, "/") {
+				fail(rw, fmt.Errorf("a fallback is a model's id such as deepseek/deepseek-v4, or a routing group's such as group/coding, not %q", v))
+				return
+			}
+			if _, _, ok := provider.FallbackGroup(v); ok {
+				continue
+			}
+			if _, _, ok := provider.ResolveRoute(v); !ok {
+				fail(rw, fmt.Errorf("no model or routing group %s to fall back to", v))
+				return
+			}
 		}
 		for _, v := range append([]string{in.Searcher}, in.SearcherThen...) {
 			if v = strings.TrimSpace(v); v != "" && v != "off" && v != cur.Searcher && !slices.Contains(cur.SearcherThen, v) {
@@ -1467,9 +1584,31 @@ func Handler(w Windows, gw *gateway.Server) http.Handler {
 			if _, sent := fields["accent"]; !sent {
 				in.Accent = cur.Accent
 			}
+			// nor whether what the routing groups saved is shown; and its small
+			// cards, which their × keeps away on their own (savings), come back
+			// when it is turned On
+			if _, sent := fields["noSavings"]; !sent {
+				in.NoSavings = cur.NoSavings
+			}
+			if _, sent := fields["noSavings"]; sent && !in.NoSavings {
+				in.NoSavingsCard, in.NoSavingsPanel, in.NoGroupSavings = false, false, false
+			} else {
+				in.NoSavingsCard, in.NoSavingsPanel, in.NoGroupSavings = cur.NoSavingsCard, cur.NoSavingsPanel, cur.NoGroupSavings
+			}
+			// nor whether every routing group's Tokens row is hidden (settings/group-tokens)
+			in.NoGroupTokens = cur.NoGroupTokens
 			// nor whether a value masked for the first time is told (Must2333)
 			if _, sent := fields["maskAlert"]; !sent {
 				in.MaskAlert = cur.MaskAlert
+			}
+			// nor whether replies ask for a shorter final answer, drawn by the
+			// gateway's settings script (#8530)
+			if _, sent := fields["conciseOutput"]; !sent {
+				in.ConciseOutput = cur.ConciseOutput
+			}
+			// nor what the allowance cards leave off
+			if _, sent := fields["cardHide"]; !sent {
+				in.CardHide = cur.CardHide
 			}
 			in.SearchAll = cur.SearchAll // set on its own (search-all below)
 			in.AgentOrder, in.AgentsHidden, in.AgentsShown = cur.AgentOrder, cur.AgentsHidden, cur.AgentsShown
@@ -1499,6 +1638,7 @@ func Handler(w Windows, gw *gateway.Server) http.Handler {
 			in.AllowIPs = cur.AllowIPs                         // set on its own (allowips below)
 			in.FetchPrivate = cur.FetchPrivate                 // in settings.json only
 			in.RouterNote = cur.RouterNote                     // set on its own (the Library's servers/hub-note)
+			in.MCPTelemetry = cur.MCPTelemetry                 // set on its own (the Library's servers/no-track)
 			in.GitHubToken = cur.GitHubToken                   // set on its own (github-token below), never sent to the page
 			in.ProxyCustom = cur.ProxyCustom                   // set by settings.Save from the proxy, never by the page
 			in.RequestArchive = cur.RequestArchive             // the Gateway page's, set on its own
@@ -1510,6 +1650,7 @@ func Handler(w Windows, gw *gateway.Server) http.Handler {
 			in.RedactModelName = cur.RedactModelName           // set on its own (privacy-model)
 			in.RedactModelScore = cur.RedactModelScore         // set on its own (privacy-model)
 			in.RedactModelOff = cur.RedactModelOff             // set on its own (privacy-model)
+			in.RedactModelDevice = cur.RedactModelDevice       // set on its own (privacy-model)
 			in.RedactModelAuto = cur.RedactModelAuto           // set on its own (masking)
 			in.RedactRouteTo = cur.RedactRouteTo               // set on its own (redact-route)
 			in.RedactActions = cur.RedactActions               // set on their own (redact-actions below)
@@ -1520,8 +1661,12 @@ func Handler(w Windows, gw *gateway.Server) http.Handler {
 			in.RequestArchiveLocal, in.RequestArchiveLocalMB = cur.RequestArchiveLocal, cur.RequestArchiveLocalMB
 			// used or left is the Usage page's toggle as much as Settings', set on its own
 			in.QuotaLeft = cur.QuotaLeft
-			in.QuotaReads = cur.QuotaReads // set on its own (quota-reads below)
-			in.UsageOrder = cur.UsageOrder // the Usage page's, dragged there
+			in.QuotaReads = cur.QuotaReads               // set on its own (quota-reads below)
+			in.UsageOrder = cur.UsageOrder               // the Usage page's, dragged there
+			in.PluginPagesFolded = cur.PluginPagesFolded // sidebar Plugins group folded (plugin-pages/fold)
+			in.NavFolded = cur.NavFolded                 // sidebar groups folded (nav/fold)
+			in.ProviderGroups = cur.ProviderGroups       // the Providers page's own groups (providers/groups)
+			in.ProviderUngroupedAt, in.ProviderUngroupedFolded = cur.ProviderUngroupedAt, cur.ProviderUngroupedFolded
 			// and what the tray panel's Allowances tab leaves out, set there
 			in.PanelUsageHidden = cur.PanelUsageHidden
 			// and the clients the Usage page's Agents list leaves out, set there
@@ -1535,7 +1680,7 @@ func Handler(w Windows, gw *gateway.Server) http.Handler {
 			// and the clients it counts as agents, set there too (#1958)
 			in.ClientAgents = cur.ClientAgents
 			// how agents' lists name models, set on its own for the agents to be told
-			in.PlainNames, in.PlainOwnNames = cur.PlainNames, cur.PlainOwnNames
+			in.PlainNames, in.PlainOwnNames, in.IDNames, in.ProviderFirst, in.AgentSuffix = cur.PlainNames, cur.PlainOwnNames, cur.IDNames, cur.ProviderFirst, cur.AgentSuffix
 			in.BareModelIDs = cur.BareModelIDs // set on its own (bare-ids below)
 			in.BusyLoad = cur.BusyLoad         // and so is this (busy-load below)
 			// what every routing group does that says nothing of its own,
@@ -1548,6 +1693,10 @@ func Handler(w Windows, gw *gateway.Server) http.Handler {
 			in.CodexAsyncCompact, in.CodexAsyncCompactPercent = cur.CodexAsyncCompact, cur.CodexAsyncCompactPercent
 			// Claude Desktop's list, set in its row on the Agents page
 			in.DesktopLongest = cur.DesktopLongest
+			// and whether it runs in a folder of its own, set there too (#5671)
+			in.DesktopIsolated = cur.DesktopIsolated
+			// and whether its Code tab has a Claude Code folder of its own (#6459)
+			in.DesktopIsolatedClaude = cur.DesktopIsolatedClaude
 			// and the Get started card put away, from the card itself
 			in.GuideHidden = cur.GuideHidden
 
@@ -1556,10 +1705,11 @@ func Handler(w Windows, gw *gateway.Server) http.Handler {
 			in.CodexPredictions = cur.CodexPredictions   // and codex-predictions
 			// and so is the model Codex's auto-review runs on (codex-auto-review)
 			in.CodexAutoReview = cur.CodexAutoReview
-			// and the models Codex's and Desktop's subagents are put on, set
-			// in their Agents rows
+			// and the models Codex's, Desktop's and agy's subagents are put
+			// on, set in their Agents rows
 			in.CodexSubagentModel = cur.CodexSubagentModel
 			in.DesktopSubagentModel = cur.DesktopSubagentModel
+			in.AgySubagentModel = cur.AgySubagentModel
 			in.DesktopSubagentEffort = cur.DesktopSubagentEffort
 			in.ChinaMirror = cur.ChinaMirror // the Plugins page's, set on its own
 			in.NPMRegistry = cur.NPMRegistry // and its npm registry
@@ -1739,8 +1889,10 @@ func Handler(w Windows, gw *gateway.Server) http.Handler {
 	// whether the agents' lists name a model with its provider's after it or
 	// alone (#335): their files are written again, and Codex asks again
 	mux.HandleFunc("POST /api/settings/plain-names", func(rw http.ResponseWriter, r *http.Request) {
-		// Mode is on, own (#92: not on the names the user gave) or off; a
-		// body of On alone is the two-way switch's, On meaning plain
+		// Mode is on, own (#92: not on the names the user gave), off, id
+		// (#8645: Model IDs as names) or first (Sinian__ on X: the
+		// provider before the name); a body of On alone is the two-way
+		// switch's, On meaning plain
 		var in struct {
 			On   bool
 			Mode string
@@ -1816,6 +1968,76 @@ func Handler(w Windows, gw *gateway.Server) http.Handler {
 			s.GuideHidden = in.Hidden
 			return nil
 		}); err != nil {
+			fail(rw, err)
+			return
+		}
+		writeJSON(rw, settingsState())
+	})
+	// what the routing groups saved, shown or not: {"on"} is Routing
+	// savings everywhere (NoSavings), and On brings the small cards back
+	// too; {"card"} is the small cards alone (NoSavingsCard), which their
+	// × turns off and leaves the Routing groups page's panel be;
+	// {"panel"} is that panel alone (NoSavingsPanel), its Hide,
+	// and On brings it back as well; {"groups"} is the line under each
+	// group's Tokens row (NoGroupSavings, chen, 12-07), with a row of its
+	// own, and On brings it back too: On shows everything Off hid
+	// (OnurBennm on X)
+	mux.HandleFunc("POST /api/settings/savings", func(rw http.ResponseWriter, r *http.Request) {
+		var in struct{ On, Card, Panel, Groups *bool }
+		if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
+			fail(rw, err)
+			return
+		}
+		if in.On == nil && in.Card == nil && in.Panel == nil && in.Groups == nil {
+			http.Error(rw, `send "on", "card", "panel" or "groups"`, http.StatusBadRequest)
+			return
+		}
+		s, err := settings.LoadChecked()
+		if err != nil {
+			fail(rw, err)
+			return
+		}
+		if in.On != nil {
+			s.NoSavings = !*in.On
+			if *in.On {
+				s.NoSavingsCard, s.NoSavingsPanel, s.NoGroupSavings = false, false, false
+			}
+		}
+		if in.Card != nil {
+			s.NoSavingsCard = !*in.Card
+		}
+		if in.Panel != nil {
+			s.NoSavingsPanel = !*in.Panel
+		}
+		if in.Groups != nil {
+			s.NoGroupSavings = !*in.Groups
+		}
+		if err := settings.Save(s); err != nil {
+			fail(rw, err)
+			return
+		}
+		writeJSON(rw, settingsState())
+	})
+	// whether every routing group's Tokens row is shown (NoGroupTokens,
+	// chen on Discord, 12-09): the row's right-click Hide this line and
+	// Settings › General › Advanced's Tokens on group cards
+	mux.HandleFunc("POST /api/settings/group-tokens", func(rw http.ResponseWriter, r *http.Request) {
+		var in struct{ On *bool }
+		if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
+			fail(rw, err)
+			return
+		}
+		if in.On == nil {
+			http.Error(rw, `send "on"`, http.StatusBadRequest)
+			return
+		}
+		s, err := settings.LoadChecked()
+		if err != nil {
+			fail(rw, err)
+			return
+		}
+		s.NoGroupTokens = !*in.On
+		if err := settings.Save(s); err != nil {
 			fail(rw, err)
 			return
 		}
@@ -2824,13 +3046,29 @@ func held(h http.Handler) http.Handler {
 			// anything that may have written drops what was held, once it
 			// has answered with it
 			defer provider.Changed()
+			if api {
+				// and one from blackpie's own window (noFramedAPI), not a
+				// plugin's page, is the user's own change, which a list
+				// named for the Codex app reaches the running app for at
+				// once (ashh on Discord: a provider added or dragged
+				// waited for a restart)
+				provider.UserAsked()
+			}
 		}
 		h.ServeHTTP(rw, r)
 	})
 }
 
+// stateSettings is s without the credentials Settings' own read keeps on
+// disk (settingsState), for /api/state, which is polled, and the start's
+// read of the last one (lastKnown), which puts today's settings in it
+func stateSettings(s settings.Settings) settings.Settings {
+	s.LANKey, s.GitHubToken = "", ""
+	return s
+}
+
 func state() stateJSON {
-	s := stateJSON{Agents: []agentJSON{}, Profiles: []profileJSON{}, Catalog: catalog.Source(), Settings: settings.Load()}
+	s := stateJSON{Agents: []agentJSON{}, Profiles: []profileJSON{}, Catalog: catalog.Source(), Settings: stateSettings(settings.Load())}
 	// state() is asked for after nearly every click, so the rate — a
 	// network fetch once every TTL — is only worth its rare latency when
 	// cny is actually chosen; usd never looks at it
@@ -2875,8 +3113,16 @@ func state() stateJSON {
 		} else {
 			aj.Source = a.Source()
 			aj.Failover = a.FailingOver != nil && a.FailingOver()
+			if a.ThroughApp != nil {
+				aj.Through = a.ThroughApp()
+			}
 		}
 		aj.AppRestart = a.AppBehind()
+		if a.ID == "claude-desktop" && a.WSL == "" {
+			if iso, ok := agent.DesktopIsolatedHere(); ok {
+				aj.Isolated = &iso
+			}
+		}
 		if a.Import != nil {
 			aj.Import = a.Import()
 			if a.Added != nil {
@@ -3146,6 +3392,59 @@ func writeJSONRows[T any](rw http.ResponseWriter, r *http.Request, key string, r
 	return tag
 }
 
+// switchNotice is what a done switch left undone: said, an i18n.js key,
+// with its {user}.
+type switchNotice struct {
+	Said string `json:"said"`
+	User string `json:"user"`
+}
+
+// agyStaysSaid is an agy switch to an account with no unified sign-in in
+// blackpie (provider.AgyUnifiedMissing): by whether newer agy, too, stays on
+// the account it had, or the Antigravity app alone.
+var agyStaysSaid = map[bool]string{
+	true:  "agy 1.5.29 and earlier now use {user}. Newer agy and the Antigravity app stay on the account they had until you sign in to {user} once in agy or the Antigravity app; blackpie keeps that sign-in for the next switch.",
+	false: "agy now uses {user}. The Antigravity app stays on the account it had until you sign in to {user} once in agy or the Antigravity app; blackpie keeps that sign-in for the next switch.",
+}
+
+// agySwitchNotice is what an agy switch says it left undone, nil for nothing.
+func agySwitchNotice(newAgy, ok bool) *switchNotice {
+	if !ok {
+		return nil
+	}
+	return &switchNotice{Said: agyStaysSaid[newAgy]}
+}
+
+// agyUnlistedSaid is an agy switch refused because processes couldn't be
+// listed, in an i18n.js key.
+const agyUnlistedSaid = "blackpie couldn't tell whether agy or the Antigravity app is running, so nothing was changed. Try again"
+
+// agyRunningSaid is a refused agy switch in an i18n.js key, its pids in
+// {pids} (the plugin's among them) and {plugin}.
+func agyRunningSaid(r provider.AgyRunning) string {
+	agy := len(r.PIDs) > 0 || len(r.Plugin) > 0 && r.App
+	switch {
+	case r.App && agy:
+		return "Quit the Antigravity app and agy (pid {pids}) first: while they run they keep the account they started on and write it back over a switch. Nothing was changed"
+	case r.App:
+		return "Quit the Antigravity app first: while it runs it keeps the account it started on and writes it back over a switch. Nothing was changed"
+	case len(r.PIDs) > 0:
+		return "Quit agy (pid {pids}) first: while it runs it keeps the account it started on and writes it back over a switch. Nothing was changed"
+	}
+	return "The Antigravity CLI plugin's agy (pid {plugin}) is still on agy's account; it ends by itself within ten minutes, then switch. Nothing was changed"
+}
+
+func joinPIDs(pids []int) string {
+	if len(pids) == 0 {
+		return ""
+	}
+	s := make([]string, len(pids))
+	for i, p := range pids {
+		s[i] = strconv.Itoa(p)
+	}
+	return strings.Join(s, ", ")
+}
+
 func fail(rw http.ResponseWriter, err error) {
 	rw.Header().Set("Content-Type", "application/json")
 	rw.WriteHeader(http.StatusBadRequest)
@@ -3154,6 +3453,16 @@ func fail(rw http.ResponseWriter, err error) {
 	if errors.As(err, &unavailable) {
 		out["code"] = "runtime_unavailable"
 		out["offline"] = string(unavailable.Offline)
+	}
+	// a switch of agy's sign-in refused while agy or the Antigravity app
+	// runs on it (#1908): what runs, said in the reader's language
+	var agyRunning *provider.AgyRunning
+	if errors.As(err, &agyRunning) {
+		out["code"], out["said"], out["pids"], out["plugin"] = "agy_running", agyRunningSaid(*agyRunning), joinPIDs(append(slices.Clone(agyRunning.PIDs), agyRunning.Plugin...)), joinPIDs(agyRunning.Plugin)
+	}
+	var agyUnlisted *provider.AgyUnlistedError
+	if errors.As(err, &agyUnlisted) {
+		out["code"], out["said"] = "agy_unlisted", agyUnlistedSaid
 	}
 	// a save refused because a folder on the way to blackpie's own isn't the
 	// user's: the window offers to make it theirs again
@@ -3185,6 +3494,14 @@ func fail(rw http.ResponseWriter, err error) {
 		if signedIn.Only {
 			out["code"] = "signed_in_only"
 		}
+	}
+	// a skill's download that broke partway, or that the reader stopped
+	// (library/download.go), said in the reader's language
+	var partway *library.PartwayError
+	if errors.As(err, &partway) {
+		out["code"], out["said"], out["detail"] = "download_partway", library.PartwaySaid, partway.Err.Error()
+	} else if errors.Is(err, library.ErrCancelled) {
+		out["code"], out["said"] = "download_cancelled", "Download cancelled"
 	}
 	// a text that isn't a group to import (laincatx on X), said in the
 	// reader's language

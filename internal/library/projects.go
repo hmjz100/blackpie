@@ -69,6 +69,7 @@ var projectSkillsDirs = map[string]string{
 	"cursor":      ".agents/skills",
 	"copilot":     ".agents/skills",
 	"agy":         ".agents/skills",
+	"antigravity": ".agents/skills",
 	"kimi":        ".agents/skills",
 	"goose":       ".agents/skills",
 	"grok":        ".agents/skills",
@@ -117,13 +118,20 @@ func (l *Library) syncProject(p *Project, res *Result) {
 		return
 	}
 	want := map[string]string{} // entry → the skill
+	// the entries given as copies: all of them in a project that takes
+	// copies, else those an agent reads that skips blackpie's link there
+	// (projectCopies): Antigravity's on every system, and on Windows a
+	// junction, blackpie's link without the right to make a symlink
+	copies := map[string]bool{}
 	for name, agents := range p.Skills {
 		if l.skill(name) == nil {
 			continue
 		}
 		for _, id := range agents {
 			if d := ProjectSkillsDir(id); d != "" {
-				want[d+"/"+name] = name
+				e := d + "/" + name
+				want[e] = name
+				copies[e] = copies[e] || p.Copy || projectCopies(id)
 			}
 		}
 	}
@@ -133,7 +141,7 @@ func (l *Library) syncProject(p *Project, res *Result) {
 			continue
 		}
 		name, abs := filepath.Base(filepath.FromSlash(e)), filepath.Join(p.Dir, filepath.FromSlash(e))
-		if !ours(abs, name) {
+		if !ours(abs, name) && !l.movedLink(abs, name) {
 			continue // gone, or the user's own by now: forgotten, left as it is
 		}
 		if err := unlink(abs); err != nil {
@@ -150,7 +158,7 @@ func (l *Library) syncProject(p *Project, res *Result) {
 	})
 	for _, e := range entries {
 		name := want[e]
-		switch err := p.place(e, name); {
+		switch err := p.place(l, e, name, copies[e]); {
 		case err == nil:
 			placed = append(placed, e)
 		case errors.Is(err, errForeign):
@@ -177,31 +185,35 @@ var errForeign = errors.New("not blackpie's")
 
 // place puts a skill at e in the project: a link to the library's, or a
 // copy made again whenever the library's differs from it.
-func (p *Project) place(e, name string) error {
+func (p *Project) place(l *Library, e, name string, asCopy bool) error {
 	abs := filepath.Join(p.Dir, filepath.FromSlash(e))
 	if fi, err := os.Lstat(abs); err == nil {
-		if !ours(abs, name) {
+		if l.movedLink(abs, name) {
+			// Our own link from an earlier library location (data move or
+			// blackpie → blackpie migration): fall through to unlink and relink.
+		} else if !ours(abs, name) {
 			return errForeign
-		}
-		link := linkEntry(fi)
-		// a copy stands for a link on Windows without the right to make one
-		if !p.Copy && link {
-			return nil
-		}
-		if !link {
-			current, err := copyIsFresh(abs, hashDir(realDir(skillDir(name))), false)
-			if err != nil {
-				return err
-			}
-			if (p.Copy || runtime.GOOS == "windows") && current {
+		} else {
+			link := linkEntry(fi)
+			// a copy stands for a link on Windows without the right to make one
+			if !asCopy && link {
 				return nil
+			}
+			if !link {
+				current, err := copyIsFresh(abs, hashDir(realDir(skillDir(name))), false)
+				if err != nil {
+					return err
+				}
+				if (asCopy || runtime.GOOS == "windows") && current {
+					return nil
+				}
 			}
 		}
 	}
 	if err := p.mkdirs(filepath.Dir(abs)); err != nil {
 		return err
 	}
-	if !p.Copy {
+	if !asCopy {
 		if err := unlink(abs); err != nil {
 			return err
 		}

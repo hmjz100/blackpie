@@ -75,10 +75,15 @@ const (
 	// cache_control's ttl "1h" (cache_creation's ephemeral_1h_input_tokens)
 	// without it being read, as Claude Code asks of a subscription (#2302)
 	cacheHour = time.Hour
-	// stickKeep is how long a conversation's last answerer is remembered.
-	stickKeep = 24 * time.Hour
+	// stickKeep is how long a conversation's last answerer is remembered,
+	// counted from its last answer: a binding in use is renewed by every
+	// answer. A long task is often picked up again after a weekend or a
+	// week, and a binding gone by then moves it to another provider, which
+	// refuses the reasoning the first sealed (invalid_encrypted_content;
+	// npikng161274 on X).
+	stickKeep = 30 * 24 * time.Hour
 	// sticksKept is how many conversations, the latest, are kept on disk.
-	sticksKept = 512
+	sticksKept = 4096
 )
 
 // coldAfter is how long p's vendor keeps a prompt cached without it being
@@ -238,7 +243,11 @@ func noteSticks() {
 
 // flushSticks writes what noteSticks has waiting: the gateway calls it as
 // it ends, so the blackpie it hands over to, or the next start, reads it.
-func flushSticks() { flushSticksAt(sticksPath()) }
+// What a group's rules kept of each conversation goes with it.
+func flushSticks() {
+	flushSticksAt(sticksPath())
+	flushRulesAt(rulesPath())
+}
 
 // FlushSticks is flushSticks, for blackpie ending on a signal before the
 // gateway's own end.
@@ -688,6 +697,7 @@ func affine(scope, mode string, rotate, spread, inOrder bool, in http.Header, fr
 	switch a.Why {
 	case "session", "turn", "cache":
 		a.Kept = true
+		speedKept(cs)
 		if at > 0 {
 			weightedKept(cs[0], cs[at])
 			cs = append(append([]candidate{cs[at]}, cs[:at]...), cs[at+1:]...)
@@ -699,6 +709,7 @@ func affine(scope, mode string, rotate, spread, inOrder bool, in http.Header, fr
 		}
 	case "strict":
 		a.Kept = true
+		speedKept(cs)
 		if at > 0 {
 			weightedKept(cs[0], cs[at])
 		}

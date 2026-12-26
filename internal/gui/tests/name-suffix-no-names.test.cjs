@@ -13,6 +13,7 @@ const fs = require("node:fs/promises");
 const path = require("node:path");
 const { test } = require("node:test");
 const { chromium, webkit } = require("playwright");
+const { sheetIn, sheetDone } = require("./model-sheet.cjs");
 
 const assets = path.resolve(__dirname, "../assets");
 const said = {
@@ -22,7 +23,7 @@ const said = {
   ja: "Goose, Hermes Agent には効きません：そのモデル一覧には blackpie の名前が出ません",
   de: "Wirkt nicht in Goose, Hermes Agent: deren Modelllisten zeigen blackpies Namen nicht",
 };
-const names = { en: "Names & levels", zh: "名称与推理档位" };
+const names = { en: "Model settings", zh: "模型设置" };
 
 function serve(lang, agents, late = 0) {
   const cur = { lang, theme: "light", plainNames: false, plainOwnNames: false };
@@ -92,7 +93,7 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
         await sub.waitFor();
         assert.equal(await sub.textContent(), said[lang]);
         assert.equal(await overflows(page), false, "the page scrolls sideways");
-        await page.goto("http://blackpie.test/?view=routing");
+        await page.goto("http://blackpie.test/?view=groups");
         const note = page.locator(".rt-gnames .no-names");
         await note.waitFor();
         assert.equal(await note.textContent(), said[lang]);
@@ -108,6 +109,7 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
       await page.goto("http://blackpie.test/?view=providers");
       await page.locator(".row.provider").click();
       if (!(await page.locator(".mnames:not([hidden])").count())) await page.getByRole("button", { name: names[lang], exact: true }).click();
+      await sheetIn(page);
       const note = page.locator(".mnames:not([hidden]) .msuffix .no-names");
       await note.waitFor();
       assert.equal(await note.textContent(), said[lang]);
@@ -120,10 +122,11 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
     await page.goto("http://blackpie.test/?view=providers");
     await page.locator(".row.provider").click();
     if (!(await page.locator(".mnames:not([hidden])").count())) await page.getByRole("button", { name: names.en, exact: true }).click();
+    await sheetIn(page);
     const note = page.locator(".mnames:not([hidden]) .msuffix .no-names");
     await note.waitFor();
     assert.equal(await note.textContent(), said.en);
-    for (const [view, sel] of [["routing", ".rt-gnames .no-names"], ["settings", ".row.pref .sub.no-names"]]) {
+    for (const [view, sel] of [["groups", ".rt-gnames .no-names"], ["settings", ".row.pref .sub.no-names"]]) {
       await page.goto(`http://blackpie.test/?view=${view}`);
       await page.locator(sel).waitFor();
       assert.equal(await page.locator(sel).textContent(), said.en);
@@ -135,7 +138,7 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
     await page.goto("http://blackpie.test/?view=settings");
     await page.locator("#plainNamesSegs .opt").first().waitFor();
     assert.equal(await page.locator(".row.pref", { has: page.locator("#plainNamesSegs") }).locator(".sub").count(), 0);
-    await page.goto("http://blackpie.test/?view=routing");
+    await page.goto("http://blackpie.test/?view=groups");
     await page.locator(".rt-gnames .segs").waitFor();
     assert.equal(await page.locator(".rt-gnames .no-names:visible").count(), 0);
     assert.deepEqual(errors, []);

@@ -75,8 +75,10 @@ func ourKey(k string) bool {
 // (#1332). A key of another blackpie's, which this gateway would refuse, is
 // not.
 func gatewayTakes(k string) bool {
-	_, ok := access.Authenticate(k)
-	return ok
+	who, ok := access.Authenticate(k)
+	// Blackpie Browser's key reaches no model, so an agent holding it
+	// doesn't go through blackpie
+	return ok && !who.Browser
 }
 
 // gatewayKey says want is a key blackpie gives an agent for its gateway:

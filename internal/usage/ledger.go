@@ -398,7 +398,7 @@ func logRecord(c sessions.Call) Record {
 		r.ResponseID = c.ResponseID
 		r.Compaction = codexCompactionOf(c)
 	}
-	if c.Agent == "codex" || c.Agent == "opencode" {
+	if c.Agent == "codex" || c.Agent == "opencode" || (c.Agent == "agy" && c.Requested == "") {
 		r.Requested, r.Served = c.Model, ""
 	}
 	if r.Requested != "" {
@@ -590,7 +590,11 @@ func Pricer() func(Record) *catalog.Price {
 			served = ""
 		}
 		id := r.priceID()
-		k := [4]string{id, r.Model, served, r.SessionProvider}
+		sp := r.SessionProvider
+		if sp == "" && r.Provider == UnknownProvider && agyLocal(r.Agent) {
+			sp = "antigravity"
+		}
+		k := [4]string{id, r.Model, served, sp}
 		if pr, ok := prices[k]; ok {
 			return atWindow(pr, windows[id], r.Time)
 		}
@@ -598,6 +602,19 @@ func Pricer() func(Record) *catalog.Price {
 		v, ok, ws := provider.BasePriceIn(s, id, r.Model)
 		if !ok && served != "" {
 			v, ok, ws = provider.BasePriceIn(s, id, served)
+		}
+		if !ok {
+			if fam := provider.EffortFamily(r.Model); fam != "" && fam != r.Model {
+				v, ok, ws = provider.BasePriceIn(s, id, fam)
+			}
+		}
+		if !ok && r.Provider == UnknownProvider && agyLocal(r.Agent) {
+			v, ok, ws = provider.BasePriceIn(s, "antigravity", r.Model)
+			if !ok {
+				if fam := provider.EffortFamily(r.Model); fam != "" && fam != r.Model {
+					v, ok, ws = provider.BasePriceIn(s, "antigravity", fam)
+				}
+			}
 		}
 		if ok {
 			pr = &v
@@ -840,6 +857,7 @@ func (t *Totals) addRow(r Row) {
 	t.CacheWrite1h += r.CacheWrite1h
 	t.countCache(r.Record)
 	t.Reasoning += r.Reasoning
+	t.addBytes(&r.Record)
 	switch {
 	case r.Priced:
 		t.Cost += r.Cost
@@ -847,6 +865,9 @@ func (t *Totals) addRow(r Row) {
 		t.Unpriced++
 	}
 }
+
+// Plus adds another sum into t.
+func (t *Totals) Plus(d Totals) { t.plus(&d) }
 
 // plus adds what another sum counted: a row's own, made once by addRow,
 // added to each of the many groups it is in instead of each reading the
@@ -877,6 +898,7 @@ func (t *Totals) plus(d *Totals) {
 	t.FloorOut += d.FloorOut
 	t.FloorMs += d.FloorMs
 	t.FloorN += d.FloorN
+	t.plusBytes(d)
 }
 
 // FloorAgents are the agents whose session files time a call from what
@@ -1098,6 +1120,10 @@ type Part struct {
 	TTFT      int64 `json:"ttft_ms,omitempty"`
 	DecodeMs  int64 `json:"decode_ms,omitempty"`
 	DecodeOut int   `json:"decode_out,omitempty"`
+	// the bytes its requests sent up and read back (Totals.UpBytes), for
+	// a chart of the traffic over time
+	UpBytes   int64 `json:"up_bytes,omitempty"`
+	DownBytes int64 `json:"down_bytes,omitempty"`
 }
 
 // add counts a row in the part.
@@ -1109,6 +1135,8 @@ func (p *Part) add(r Row) {
 	if r.Priced {
 		p.Cost += r.Cost
 	}
+	p.UpBytes += int64(r.UpBytes)
+	p.DownBytes += int64(r.DownBytes)
 	if r.TTFT > 0 && !r.Failed() {
 		p.Timed++
 		p.TTFT += r.TTFT
@@ -1129,6 +1157,8 @@ func (p *Part) plus(d *Totals) {
 	p.TTFT += d.TTFT
 	p.DecodeMs += d.DecodeMs
 	p.DecodeOut += d.DecodeOut
+	p.UpBytes += d.UpBytes
+	p.DownBytes += d.DownBytes
 }
 
 // SeriesPoint is a point of the timeline with its calls told apart, by each

@@ -10,13 +10,14 @@ const assets = [
   ...['arm64', 'amd64'].flatMap((a) => [`blackpie-darwin-${a}.dmg`, `blackpie-darwin-${a}.zip`]),
   ...['darwin-arm64', 'darwin-amd64', 'linux-amd64', 'linux-arm64', 'android-arm64'].map((p) => `blackpie-cli-${p}`),
   ...['amd64', 'arm64'].flatMap((a) => [`blackpie-cli-windows-${a}.exe`, `blackpie-windows-${a}.exe`, `blackpie-linux-${a}`]),
+  ...['x86_64', 'aarch64'].flatMap((a) => [`blackpie-bin-0.1.2000-1-${a}.pkg.tar.zst`, `blackpie-cli-bin-0.1.2000-1-${a}.pkg.tar.zst`]),
 ].sort();
-const files = [...assets, 'SHA256SUMS'].sort();
+const files = [...assets, 'SHA256SUMS', 'blackpie.db', 'blackpie-aarch64.db'].sort();
 // Exercise the real script with isolated command/file adapters, never gh or git.
 function script(name) {
   return readFileSync(new URL(name, import.meta.url), 'utf8').replace(/^import .*;\n/gm, '').replace(/^export /gm, '');
 }
-function publish({ conflict = false, target = sha, annotated = false, moved = false, draft = false } = {}) {
+function publish({ conflict = false, target = sha, annotated = false, moved = false, draft = false, distFiles = files } = {}) {
   const calls = [];
   let refs = 0;
   const execFileSync = (cmd, args) => {
@@ -43,7 +44,7 @@ function publish({ conflict = false, target = sha, annotated = false, moved = fa
   let error;
   try {
     runInNewContext(script('release-publish.mjs'), {
-      execFileSync, readdirSync: () => [...files, 'release-notes.md'],
+      execFileSync, readdirSync: () => [...distFiles, 'release-notes.md'],
       process: { env: { GITHUB_REPOSITORY: 'hmjz100/blackpie', VERSION: '0.1.2000' } }, console: { log() {} },
     });
   } catch (e) { error = e; }
@@ -80,14 +81,24 @@ test('a ref moved during upload leaves the release draft', () => {
   assert.equal(released(r.calls), false);
 });
 
-test('asset manifest accepts all 15 blackpie builds and rejects upstream names', () => {
+test('missing pacman database blocks publication even with 22 files', () => {
+  const withoutDb = [...assets, 'SHA256SUMS', 'blackpie.db', 'extra.txt'];
+  const r = publish({ distFiles: withoutDb });
+  assert.match(r.error?.message || '', /Incomplete release files/);
+  assert.equal(changedRelease(r.calls), false);
+});
+
+test('asset manifest accepts all 19 blackpie builds and rejects upstream names', () => {
   let written;
   const adapters = {
     createHash, readdirSync: () => assets, statSync: () => ({ size: 5 }), readFileSync: () => 'build',
     writeFileSync: (path, text) => { written = { path, text }; }, console: { log() {} },
+    process: { env: { VERSION: '0.1.2000' } },
   };
   runInNewContext(script('release-assets.mjs'), adapters);
   assert.equal(written.path, 'dist/SHA256SUMS');
   assert.deepEqual(written.text.trim().split('\n').map((line) => line.split('  ')[1]), assets);
-  assert.throws(() => runInNewContext(script('release-assets.mjs'), { ...adapters, readdirSync: () => assets.map((a) => a.replace('blackpie-', 'magpie-')) }), /Expected exactly 15/);
+  assert.throws(() => runInNewContext(script('release-assets.mjs'), { ...adapters, readdirSync: () => assets.map((a) => a.replace('blackpie-', 'blackpie-')) }), /Expected exactly 19/);
+  // the Arch packages are named for the version: without one, nothing matches
+  assert.throws(() => runInNewContext(script('release-assets.mjs'), { ...adapters, process: { env: {} } }), /VERSION is unset/);
 });

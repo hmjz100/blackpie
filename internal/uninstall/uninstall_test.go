@@ -25,7 +25,9 @@ func fakes(t *testing.T, list []*agent.Agent, isWired map[string]bool, failing m
 	wasAgents, wasWired, wasDisconnect := agents, wired, disconnectOne
 	wasFailover, wasPort, wasRestart := endFailover, portRollouts, restartCodexApp
 	wasService, wasAutostart, wasShortcut, wasScheme, wasPII, wasExe := removeService, autostartOff, removeShortcut, removeScheme, endPII, executable
+	wasTwin := leaveTwin
 	t.Cleanup(func() {
+		leaveTwin = wasTwin
 		agents, wired, disconnectOne = wasAgents, wasWired, wasDisconnect
 		endFailover, portRollouts, restartCodexApp = wasFailover, wasPort, wasRestart
 		removeService, autostartOff, removeShortcut, removeScheme, endPII, executable = wasService, wasAutostart, wasShortcut, wasScheme, wasPII, wasExe
@@ -41,6 +43,7 @@ func fakes(t *testing.T, list []*agent.Agent, isWired map[string]bool, failing m
 		return nil
 	}
 	endFailover = func() (bool, error) { did = append(did, "failover"); return true, nil }
+	leaveTwin = func() (bool, error) { did = append(did, "claude blackpie"); return false, nil }
 	portRollouts = func(time.Duration) { did = append(did, "rollouts") }
 	restartCodexApp = func(context.Context, time.Duration) (int, bool, error) {
 		did = append(did, "codex app")
@@ -89,7 +92,7 @@ func TestRunOrder(t *testing.T) {
 
 	r := Run(context.Background())
 
-	want := []string{"service", "autostart", "shortcut", "scheme", "pii", "failover", "disconnect codex", "disconnect claude", "rollouts", "codex app"}
+	want := []string{"service", "autostart", "shortcut", "scheme", "pii", "failover", "disconnect codex", "disconnect claude", "claude blackpie", "rollouts", "codex app"}
 	if !slices.Equal(*did, want) {
 		t.Fatalf("did %q, want %q", *did, want)
 	}
@@ -140,6 +143,38 @@ func TestRunCodexAppLeft(t *testing.T) {
 	}
 }
 
+// Claude Blackpie.app goes with blackpie, Claude Desktop connected or not
+// (Armitage on Discord: it stayed in Spotlight), and is said; one that
+// can't go is said too.
+func TestRunTakesClaudeBlackpie(t *testing.T) {
+	t.Run("taken", func(t *testing.T) {
+		did := fakes(t, nil, map[string]bool{}, nil)
+		r := Run(context.Background())
+		if !slices.Contains(*did, "claude blackpie") {
+			t.Fatalf("Claude Blackpie not asked after: %q", *did)
+		}
+		if slices.ContainsFunc(r.System, func(d Done) bool { return d.What == "Claude Blackpie" }) {
+			t.Fatalf("none there, yet said: %+v", r.System)
+		}
+		leaveTwin = func() (bool, error) { return true, nil }
+		r = Run(context.Background())
+		if !slices.Contains(r.Says(), "✓ removed Claude Blackpie") {
+			t.Fatalf("says %q", r.Says())
+		}
+	})
+	t.Run("failed", func(t *testing.T) {
+		fakes(t, nil, map[string]bool{}, nil)
+		leaveTwin = func() (bool, error) { return true, errors.New("Claude Blackpie is still running") }
+		r := Run(context.Background())
+		if !r.Failed() {
+			t.Fatal("not failed")
+		}
+		if says := strings.Join(r.Says(), "\n"); !strings.Contains(says, "! removed Claude Blackpie: Claude Blackpie is still running") {
+			t.Fatalf("says:\n%s", says)
+		}
+	})
+}
+
 // Skills and servers the user's agents use from the Library stay; the
 // rest of blackpie's folder goes.
 func TestDataKeepsLibraryInUse(t *testing.T) {
@@ -162,8 +197,14 @@ func TestDataKeepsLibraryInUse(t *testing.T) {
 		t.Fatalf("kept %+v", r.Kept)
 	}
 
-	// an empty Library goes with the rest
+	// an empty Library goes with the rest, a download or an install
+	// left in its hidden folders too: blackpie's, not the user's
 	os.RemoveAll(filepath.Join(library.Dir(), "skills", "docx"))
+	for _, d := range []string{".downloads/blackpie-skill-1/skills/pdf", ".installing/pdf"} {
+		if err := os.MkdirAll(filepath.Join(library.Dir(), filepath.FromSlash(d)), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
 	r = &Report{}
 	Data(r)
 	if !gone(t, appdir.Config()) || len(r.Kept) != 0 {

@@ -196,6 +196,7 @@ func (g *groupSet) freeze() {
 // summaryCounts is the second pass's sums.
 type summaryCounts struct {
 	totals                                               Totals
+	overview                                             OverviewMetrics
 	series                                               []Point
 	agents, models, keys, accounts, callerKeys, sessions groupSet
 }
@@ -233,27 +234,30 @@ func (c *summaryCounts) add(u *summaryRun, k *summaryKeying, r Record) {
 	}
 	pr := u.priceOf(r)
 	c.totals.add(r, pr)
+	c.overview.addOverview(r, pr)
 	i := bucketIndex(u.bucket, u.since, t)
 	if i >= 0 && i < len(c.series) {
 		c.series[i].add(r, pr)
 	}
 	id := ReportedAs(r.Agent) // one kept before blackpie knew the agent by name
-	c.agents.at(id, func() Group { return Group{ID: id} }).add(r, pr)
-	model := r.Model
-	if u.alias != nil {
-		model = u.alias(model)
-	}
-	key, host := r.Provider+"/"+model, ""
+	ag := c.agents.at(id, func() Group { return Group{ID: id} })
+	ag.add(r, pr)
+	ag.addOverview(r, pr)
+	// a router's calls by the model that answered (Picked)
+	key, model := pickedKey(r.Provider, r.Model, r.Served, u.alias)
+	host := ""
 	if w := who(r.Host); w != "" && (k.manyHosts[r.Provider] || w != k.goesNow[r.Provider]) {
 		key, host = key+" @ "+w, w
 	}
 	m := c.models.at(key, func() Group { return Group{ID: key, Provider: r.Provider, Model: model, Host: host} })
 	m.add(r, pr)
+	m.addOverview(r, pr)
 	m.addOwn(r, pr)
 	if r.CallerKeyID != "" {
 		g := c.callerKeys.at(r.CallerKeyID, func() Group { return Group{ID: r.CallerKeyID, CallerKeyID: r.CallerKeyID} })
 		g.CallerKeyName = r.CallerKeyName
 		g.add(r, pr)
+		g.addOverview(r, pr)
 	}
 	if k.keyProviders[r.Provider] {
 		g := c.keys.at(r.Provider+"#"+r.ProviderKeyID, func() Group {
@@ -261,12 +265,14 @@ func (c *summaryCounts) add(u *summaryRun, k *summaryKeying, r Record) {
 		})
 		g.ProviderKeyName = r.ProviderKeyName
 		g.add(r, pr)
+		g.addOverview(r, pr)
 		g.addOwn(r, pr)
 	}
 	if k.accountProviders[r.Provider] {
 		who := r.Account()
 		g := c.accounts.at(r.Provider+"@"+who, func() Group { return Group{ID: r.Provider + "@" + who, Provider: r.Provider, Account: who} })
 		g.add(r, pr)
+		g.addOverview(r, pr)
 		g.addOwn(r, pr)
 	}
 	if r.Session != "" {
@@ -275,8 +281,12 @@ func (c *summaryCounts) add(u *summaryRun, k *summaryKeying, r Record) {
 }
 
 func (c *summaryCounts) summary(u *summaryRun) Summary {
-	s := Summary{Period: u.period, Since: u.since, Totals: c.totals, Bucket: u.bucket, Series: c.series}
+	s := Summary{Period: u.period, Since: u.since, Totals: c.totals, OverviewMetrics: c.overview, Bucket: u.bucket, Series: slices.Clone(c.series)}
+	s.OverviewMetrics.finalizePercentiles()
 	byTokens := func(gs []Group) []Group {
+		for i := range gs {
+			gs[i].OverviewMetrics.finalizePercentiles()
+		}
 		sort.SliceStable(gs, func(i, j int) bool {
 			if a, b := gs[i].Tokens(), gs[j].Tokens(); a != b {
 				return a > b

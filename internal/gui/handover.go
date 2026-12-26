@@ -14,6 +14,7 @@ import (
 
 	"github.com/hmjz100/blackpie/internal/gateway"
 	"github.com/hmjz100/blackpie/internal/handoff"
+	"github.com/hmjz100/blackpie/internal/redact"
 	"github.com/hmjz100/blackpie/internal/settings"
 	"github.com/hmjz100/blackpie/internal/update"
 )
@@ -170,8 +171,10 @@ func (ho *handover) run() {
 	}
 	defer c.Close()
 	// the routing the new one goes on with: which account each
-	// conversation stuck to
+	// conversation stuck to, and how each text sent was masked, so the
+	// new one sends a conversation's earlier turns as they went
 	gateway.FlushSticks()
+	redact.FlushSent()
 	// the tool calls of this one's Claude Code runs, which their helper
 	// sends to the port the new one will serve, come back here
 	cbSock := filepath.Join(ho.offer.Dir(), "cb")

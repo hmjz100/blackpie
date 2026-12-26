@@ -129,7 +129,10 @@ async function gatewayKeyAction(action, body) {
 }
 
 function gatewayRename(k) {
-  const b = el("button", "n rename", k.name);
+  // the key's name is the user's own label (own-name): Hide accounts
+  // hides an address in it only, not a name that reads as an account's
+  // login (0xBCD18E on X)
+  const b = el("button", "n rename own-name", k.name);
   b.title = t("Rename");
   b.onclick = () => {
     const i = input(k.name, t("Name"));
@@ -225,7 +228,7 @@ function renderGatewayKeys() {
     tick.onclick = () => gatewayKeyAction(k.off ? "on-key" : "off-key", { key: k.id });
     // the copy sits by the key it copies (the owner: stranded among the
     // badges it read as nobody's); Rotate and Remove wait in the row's menu
-    row.append(tick, gatewayRename(k), el("span", "plan mono", k.masked), copyCallerKeyBtn(k), el("span", "grow"), gatewayModelsBadge(k), gatewayQuotasBadge(k), gatewayLimitBadge(k), gatewayKeyMore(k));
+    row.append(tick, gatewayRename(k), el("span", "plan mono", k.masked), copyCallerKeyBtn(k), el("span", "grow"), ...(k.browser ? [gatewayBrowserTag()] : []), gatewayModelsBadge(k), gatewayQuotasBadge(k), gatewayLimitBadge(k), gatewayKeyMore(k));
     const under = gatewayLimit?.id === k.id ? [gatewayLimitEditor(k)] : keyUsed(k).map((u) => gatewayLimitLine(k, u));
     if (under.length) row.classList.add("with-limit"), row.append(...under);
     list.append(row);
@@ -328,6 +331,14 @@ function gatewayKeyMore(k) {
     ]);
   };
   return more;
+}
+
+// Blackpie Browser's key (the one the extension's zip was given) says so in
+// its row: it connects the extension and nothing else
+function gatewayBrowserTag() {
+  const tag = el("span", "amodels key-readonly key-browser set", t("Browser only"));
+  tag.title = t("This key connects the Blackpie Browser extension and nothing else. It can't use models, MCP servers or stats.");
+  return tag;
 }
 
 function askGatewayKey(k, rotate) {

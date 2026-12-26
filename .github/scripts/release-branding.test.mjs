@@ -23,7 +23,15 @@ test('visible shell branding changes without migrating stored data or import pro
   assert.equal(manifest.short_name, 'blackpie');
   assert.ok(read('internal/gui/app.go').includes('Name:           "blackpie"'));
   assert.ok(read('internal/gui/lightweight.go').includes('Title:            "blackpie"'));
-  assert.ok(read('internal/gui/scheme_linux.go').includes('\nName=blackpie\n'));
+  // the menu entry is one file: the app embeds it, and the Arch package
+  // installs it with the command that package puts on PATH
+  const entry = read('internal/gui/blackpie.desktop');
+  for (const line of ['Name=blackpie', 'Icon=blackpie', 'Exec=@EXE@ %u', 'MimeType=x-scheme-handler/blackpie;']) assert.ok(entry.includes(`\n${line}\n`), line);
+  assert.ok(!read('internal/gui/scheme_linux.go').includes('[Desktop Entry]'));
+  for (const pkg of ['build/arch/blackpie-bin/PKGBUILD', 'build/arch/blackpie-cli-bin/PKGBUILD']) {
+    assert.ok(read(pkg).includes('"$pkgdir/usr/bin/blackpie"'), pkg);
+  }
+  assert.ok(read('build/arch/blackpie-bin/PKGBUILD').includes('/usr/share/applications/blackpie.desktop'));
   assert.ok(read('internal/gui/desktop.go').includes('const programName = "blackpie"'));
   assert.ok(read('internal/gui/scheme_windows.go').includes('Software\\Classes\\blackpie'));
   const win = JSON.parse(read('build/windows/winres.json'));

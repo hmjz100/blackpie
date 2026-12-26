@@ -102,12 +102,14 @@ func PlacesOf(exe, mode string) (Places, error) {
 	}
 	p := Places{Config: appdir.Installed(), Cache: appdir.InstalledCache(), SystemCache: systemCache}
 	if win {
-		// WebView2's default with no folder given: %AppData%\<exe name>
-		ad := os.Getenv("AppData")
-		if !filepath.IsAbs(ad) {
-			return Places{}, errors.New("AppData is not set")
+		// Fixed WebView2 profile folder (%LOCALAPPDATA%\blackpie\webview2),
+		// independent of executable filename so test/preview builds share one
+		// profile instead of creating %AppData%\<exe name>.
+		w := appdir.InstalledWebView()
+		if !filepath.IsAbs(w) {
+			return Places{}, errors.New("LOCALAPPDATA is not set")
 		}
-		p.Web = filepath.Join(ad, filepath.Base(exe))
+		p.Web = w
 	}
 	return p, nil
 }
@@ -269,6 +271,10 @@ func Preflight(exe, mode string) error {
 	}
 	p, err := PlacesOf(exe, mode)
 	if err != nil {
+		return err
+	}
+	// a move puts what is there aside: not a newer blackpie's data
+	if err := appdir.UpgradedIn(p.Config); err != nil {
 		return err
 	}
 	for _, d := range []string{p.Config, p.Cache, p.SystemCache, p.Web} {

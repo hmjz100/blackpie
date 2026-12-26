@@ -233,7 +233,7 @@ func TestFeaturedSkills(t *testing.T) {
 	t.Cleanup(func() { popular.Lock(); popular.list = nil; popular.Unlock() })
 
 	list, _ := MarketSkills("")
-	if len(list) != 3 || list[0].ID != "magpie-community/plugins/blackpie-setup" || list[1].ID != "magpie-community/plugins/blackpie-quota" || list[2].ID != "o/r/pdf" {
+	if len(list) != 4 || list[0].ID != "magpie-community/plugins/blackpie-setup" || list[1].ID != "magpie-community/plugins/blackpie-quota" || list[2].ID != "magpie-community/plugins/blackpie-sessions" || list[3].ID != "o/r/pdf" {
 		t.Fatalf("market: %+v", list)
 	}
 	for _, m := range list[:2] {
@@ -243,6 +243,12 @@ func TestFeaturedSkills(t *testing.T) {
 	}
 	if list, _ := MarketSkills("quota"); len(list) == 0 || list[0].SkillID != "blackpie-quota" || slices.ContainsFunc(list, func(m MarketSkill) bool { return m.SkillID == "blackpie-setup" }) {
 		t.Fatalf("quota: %+v", list)
+	}
+	// yansheng1003 on X: an agent searches every agent's sessions
+	for _, q := range []string{"sessions", "conversation"} {
+		if list, _ := MarketSkills(q); len(list) == 0 || list[0].SkillID != "blackpie-sessions" {
+			t.Fatalf("%s: %+v", q, list)
+		}
 	}
 	// Leyuu_5 on X: an agent sets blackpie up; found by what a user searches
 	for _, q := range []string{"setup", "routing", "gateway key"} {
@@ -471,5 +477,39 @@ func TestBlackpieImageRecognitionIsOptIn(t *testing.T) {
 	}
 	if search := (Server{Name: "web", Transport: "stdio", Command: s.Command, Args: []string{"mcp", "search"}}); serverKey(&search) == serverKey(s) {
 		t.Fatal("vision and search share a key")
+	}
+}
+
+// Blackpie Sessions is offered beside blackpie's other servers but, since an
+// agent given it reads the user's other conversations, only to the agents
+// picked for it; it acts as this computer's user, and a copy at another
+// path is the same server.
+func TestSessionsServerInDiscover(t *testing.T) {
+	sandbox(t)
+	list, err := MarketServers("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.ContainsFunc(list, func(m MarketServer) bool { return m.ID == sessionsServerName && m.OptIn }) {
+		t.Fatalf("%s not in Discover as opt-in: %+v", sessionsServerName, list)
+	}
+	ok(t)(InstallServer(sessionsServerName, nil, []string{"claude"}))
+	l, err := load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := l.server(sessionsServerName)
+	if s == nil || strings.Join(s.Agents, ",") != "claude" || !filepath.IsAbs(s.Command) || strings.Join(s.Args, " ") != "mcp sessions" {
+		t.Fatalf("added as %+v", s)
+	}
+	if !hereOnly(s) {
+		t.Fatal("the sessions server is offered to other computers")
+	}
+	other := Server{Name: "said", Transport: "stdio", Command: "/opt/other/blackpie", Args: []string{"mcp", "sessions"}}
+	if serverKey(&other) != serverKey(s) {
+		t.Fatalf("keys %q and %q", serverKey(&other), serverKey(s))
+	}
+	if search := (Server{Name: "web", Transport: "stdio", Command: s.Command, Args: []string{"mcp", "search"}}); serverKey(&search) == serverKey(s) {
+		t.Fatal("search and sessions share a key")
 	}
 }

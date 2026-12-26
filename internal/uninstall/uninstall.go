@@ -75,6 +75,7 @@ func (r *Report) Failed() bool {
 var (
 	agents          = agent.All
 	endFailover     = agent.EndCodexFailover
+	leaveTwin       = agent.LeaveClaudeBlackpie
 	portRollouts    = agent.PortCodexRollouts
 	restartCodexApp = provider.RestartCodexAppWhenIdle
 	removeService   = func() error {
@@ -125,6 +126,15 @@ func Agents(ctx context.Context, r *Report) {
 		r.Agents = append(r.Agents, d)
 		codex = codex || a.ID == "codex"
 	}
+	// Claude Blackpie.app, which Claude Desktop's Disconnect took away if it
+	// was on blackpie, and which stayed in Applications otherwise
+	if was, err := leaveTwin(); was || err != nil {
+		d := Done{What: "Claude Blackpie"}
+		if err != nil {
+			d.Err = err.Error()
+		}
+		r.System = append(r.System, d)
+	}
 	// the threads Codex ran on blackpie's models open without blackpie
 	portRollouts(10 * time.Second)
 	if codex {
@@ -138,7 +148,7 @@ func Agents(ctx context.Context, r *Report) {
 // disconnect is the Agents page's Disconnect, and for an app whose
 // settings can't be read while it is closed, its offline disconnect.
 func disconnect(a *agent.Agent) error {
-	err := a.Disconnect()
+	err := a.Leave()
 	var off *agent.RuntimeUnavailableError
 	if errors.As(err, &off) && off.Offline == agent.OfflineDisconnect && a.Native != nil && a.Native.ExecuteOffline != nil {
 		plan, perr := a.Native.Disconnect()
@@ -207,14 +217,15 @@ func Folders() (remove []string, keep string) {
 
 // libraryInUse says whether the Library holds skills, servers or hooks:
 // an agent given one reads it from there, or has it from there, and it
-// is the user's, so it stays.
+// is the user's, so it stays. Its hidden folders are blackpie's work in
+// progress (a download, an install being put together), not the user's.
 func libraryInUse() bool {
 	es, err := os.ReadDir(library.Dir())
 	if err != nil {
 		return false
 	}
 	for _, e := range es {
-		if e.IsDir() {
+		if e.IsDir() && !strings.HasPrefix(e.Name(), ".") {
 			if sub, _ := os.ReadDir(filepath.Join(library.Dir(), e.Name())); len(sub) > 0 {
 				return true
 			}

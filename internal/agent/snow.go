@@ -40,7 +40,6 @@ import (
 	"github.com/tidwall/jsonc"
 
 	"github.com/hmjz100/blackpie/internal/edit"
-	"github.com/hmjz100/blackpie/internal/gateway"
 )
 
 // snowProfile is the name of the profile blackpie writes.
@@ -444,7 +443,8 @@ func snowIn(at place) *Agent {
 
 // snowOurKey says k is a key blackpie gives Snow CLI.
 func snowOurKey(k string) bool {
-	return k != "" && (ourKey(k) || strings.HasPrefix(k, gateway.Token+"-"))
+	// in a distro the key names Snow under the WSL key (agentKeyAt)
+	return k != "" && gatewayKey(k)
 }
 
 // snowIsOurs says a profile (or config.json) is blackpie's: its key is one

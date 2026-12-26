@@ -43,6 +43,8 @@ var wslMore = []struct {
 	{"goose", ".config/goose/custom_providers/blackpie.json", "/v1"},
 	{"mothx", ".mothx/settings.json", "/v1"},
 	{"penguin", ".penguin/data/default_project/.project_config.toml", "/v1"},
+	// EKvan on Discord: Hermes Agent in WSL was found, OpenClaw wasn't
+	{"openclaw", ".openclaw/openclaw.json", "/v1"},
 	{"reasonix", ".reasonix/config.toml", "/v1"},
 }
 
@@ -70,15 +72,17 @@ func moveHostDirs(t *testing.T) string {
 	moved := t.TempDir()
 	for _, v := range []string{"OPENCODE_CONFIG_DIR", "MIMOCODE_HOME", "DEVECO_CONFIG_DIR", "KIMI_CODE_HOME", "KIMI_SHARE_DIR", "PI_CODING_AGENT_DIR",
 		"HERMES_HOME", "GROK_HOME", "FACTORY_HOME_OVERRIDE", "MINIMAX_DATA_DIR", "QODER_CONFIG_DIR", "QODERCN_CONFIG_DIR", "DSH_HOME", "MISTER_MORPH_CONFIG",
-		"CODEBUDDY_CONFIG_DIR", "CLINE_DIR", "CLINE_DATA_DIR", "ATOMCODE_HOME", "REASONIX_HOME", "SNOW_CONFIG_DIR", "MOTHX_DIR", "PENGUIN_HOME", "APPDATA"} {
+		"CODEBUDDY_CONFIG_DIR", "CLINE_DIR", "CLINE_DATA_DIR", "ATOMCODE_HOME", "REASONIX_HOME", "SNOW_CONFIG_DIR", "MOTHX_DIR", "PENGUIN_HOME",
+		"OPENCLAW_HOME", "OPENCLAW_STATE_DIR", "OPENCLAW_CONFIG_PATH", "APPDATA"} {
 		t.Setenv(v, filepath.Join(moved, v))
 	}
 	return moved
 }
 
-// The probe asks after each of them by its folder and, but for grok and
-// fx, whose names other tools have too, its command; and finds each by
-// either.
+// The probe asks after each of them by its folder and, but for grok,
+// whose name other tools have too, its command; and finds each by either.
+// fx's command, which the JSON viewer's shares, is asked its version
+// (TestWSLFxByItsVersion).
 func TestWSLProbeFindsMoreAgents(t *testing.T) {
 	for _, c := range wslMore {
 		k := wslKindOf(c.id)
@@ -102,7 +106,7 @@ func TestWSLProbeFindsMoreAgents(t *testing.T) {
 			}
 		}
 	}
-	for _, bin := range []string{"fx", "grok", "goose"} {
+	for _, bin := range []string{"grok", "goose"} {
 		if strings.Contains(wslProbeScript(), `command -v `+bin+` `) {
 			t.Errorf("probe takes any %s command for the agent", bin)
 		}

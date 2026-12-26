@@ -50,18 +50,37 @@ func Tilde(p string) string {
 // Group is a usage.Group with what the UI needs to draw it.
 type Group struct {
 	usage.Group
-	Name string `json:"name"`
-	Sub  string `json:"sub,omitempty"`  // models: the provider's name
-	Icon string `json:"icon,omitempty"` // a real logo, or "generic" for an unknown client
+	Name    string `json:"name"`
+	Sub     string `json:"sub,omitempty"`     // models: the provider's name
+	Icon    string `json:"icon,omitempty"`    // a real logo, or "generic" for an unknown client
+	Billing string `json:"billing,omitempty"` // "sub" for subscription/plan providers, "payg" for pay-as-you-go API keys
+	// Asked is the router a model's calls asked for when the model is the
+	// one it picked (usage.Picked): Name says both, "auto → …", and the
+	// row's price and clear act on the router's calls, which is what they
+	// were made under
+	Asked string `json:"asked,omitempty"`
+}
+
+// BillingSummary splits period cost into pay-as-you-go actual spend,
+// gateway subscription API-equivalent value, and direct local-session value
+// so users can read all three books apart.
+type BillingSummary struct {
+	ActualCost  float64 `json:"actual_cost"`
+	ActualCalls int     `json:"actual_calls"`
+	SubValue    float64 `json:"sub_value"`
+	SubCalls    int     `json:"sub_calls"`
+	DirectValue float64 `json:"direct_value,omitempty"`
+	DirectCalls int     `json:"direct_calls,omitempty"`
 }
 
 type Usage struct {
 	usage.Summary
-	Agents     []Group `json:"agents"`
-	Models     []Group `json:"models"`
-	Accounts   []Group `json:"accounts"`
-	CallerKeys []Group `json:"callerKeys"`
-	Path       string  `json:"path"`
+	Billing    *BillingSummary `json:"billing,omitempty"`
+	Agents     []Group         `json:"agents"`
+	Models     []Group         `json:"models"`
+	Accounts   []Group         `json:"accounts"`
+	CallerKeys []Group         `json:"callerKeys"`
+	Path       string          `json:"path"`
 }
 
 // State is the Usage page's summary of a period: what /api/usage and the
@@ -81,7 +100,22 @@ func Page(p usage.Period) Usage { return PageIn(p, nil) }
 // PageIn is Page with the period's days and the chart's hours in zone, the
 // reader's (ZoneOf); nil is this computer's.
 func PageIn(p usage.Period, zone *time.Location) Usage {
-	return stateOf(usage.SummarizeTopIn(p, PageSessions, zone))
+	return stateOf(pageSummary(p, zone))
+}
+
+// PageInSource is PageIn selecting which call sources are summarized:
+// "all" merges gateway calls with deduplicated local direct session calls,
+// "direct" summarizes only direct session calls, and "" / "gateway" stays
+// gateway-only.
+func PageInSource(p usage.Period, zone *time.Location, source string) Usage {
+	switch source {
+	case "all":
+		return stateOf(usage.SummarizeWithDirectIn(p, PageSessions, zone))
+	case "direct":
+		return stateOf(usage.DirectIn(p, zone))
+	default:
+		return PageIn(p, zone)
+	}
 }
 
 // ZoneOf is the reader's time zone, which the Usage page names in ?tz= (its
@@ -109,14 +143,54 @@ func stateOf(s usage.Summary) Usage {
 		}
 		out.Agents = append(out.Agents, ug)
 	}
-	which := providerFaces(provider.All())
+	allProviders := provider.All()
+	which := providerFaces(allProviders)
+	subProviders := map[string]bool{}
+	freeProviders := map[string]bool{}
+	for _, p := range allProviders {
+		if p.Account != nil || p.KeyPlan != "" {
+			subProviders[p.ID] = true
+		}
+		if p.CountFree {
+			freeProviders[p.ID] = true
+		}
+	}
+	for _, g := range s.Accounts {
+		if g.Provider != "" {
+			subProviders[g.Provider] = true
+		}
+	}
+	var bill BillingSummary
 	for _, g := range s.Models {
 		p := which(g.Provider)
-		ug := Group{Group: g, Name: g.Model, Sub: p.Name, Icon: p.Icon}
+		bKind := "payg"
+		switch {
+		case g.Provider == usage.UnknownProvider:
+			bKind = "direct"
+		case subProviders[g.Provider]:
+			bKind = "sub"
+		}
+		ug := Group{Group: g, Name: g.PickedName(), Sub: p.Name, Icon: p.Icon, Billing: bKind, Asked: g.Asked()}
 		if g.Host != "" {
 			ug.Sub += " · " + g.Host
 		}
 		out.Models = append(out.Models, ug)
+		switch bKind {
+		case "direct":
+			bill.DirectValue += g.Cost
+			bill.DirectCalls += g.Calls
+		case "sub":
+			bill.SubValue += g.Cost
+			bill.SubCalls += g.Calls
+		default:
+			if !freeProviders[g.Provider] {
+				bill.ActualCost += g.Cost
+			}
+			bill.ActualCalls += g.Calls
+		}
+	}
+	if bill.ActualCalls > 0 || bill.SubCalls > 0 || bill.DirectCalls > 0 {
+		out.Billing = &bill
 	}
 	// each subscription account's share, by the account that answered
 	// (#557), named as the user named it now (provider.AccountShownOf,
@@ -125,7 +199,7 @@ func stateOf(s usage.Summary) Usage {
 	// saying "account not recorded"
 	for _, g := range s.Accounts {
 		p := which(g.Provider)
-		ug := Group{Group: g, Name: provider.AccountShownOf(g.Provider, g.Account), Sub: p.Name, Icon: p.Icon}
+		ug := Group{Group: g, Name: provider.AccountShownOf(g.Provider, g.Account), Sub: p.Name, Icon: p.Icon, Billing: "sub"}
 		out.Accounts = append(out.Accounts, ug)
 	}
 	out.CallerKeys = callerGroups(s)
@@ -311,6 +385,10 @@ type Ledger struct {
 	// whole period's sums (usage.RowGroup), and how many there are
 	Groups     []RowGroup `json:"groups,omitempty"`
 	GroupCount int        `json:"groupCount,omitempty"`
+	// Tools: the MCP tool calls of the rows the filter keeps, by server
+	// and tool, the most called first, while it keeps those alone (the
+	// MCP tool purpose)
+	Tools []usage.ToolCalls `json:"tools,omitempty"`
 }
 
 // Share is a usage.Share with the name and logo the page shows it by.
@@ -375,6 +453,7 @@ func LedgerPage(p usage.Period, f usage.Filter, offset, limit int) Ledger {
 	out.Through, out.Direct, out.Reported = l.Through, l.Direct, l.Reported
 	out.Bucket, out.Series = l.Bucket, l.Series
 	out.Purposes = l.Purposes
+	out.Tools = l.Tools
 	out.Day = f.Day
 	out.GroupCount = l.GroupCount
 	for _, g := range l.Groups {

@@ -209,8 +209,8 @@ func readAnthropic(body []byte, clientMarks, facts bool) (*Request, error) {
 						msg.Parts = append(msg.Parts, Part{Kind: ToolResult, CallID: anthropicInID(b.ToolUseID)})
 						break
 					}
-					out, images := toolOutput(b.Content)
-					msg.Parts = append(msg.Parts, Part{Kind: ToolResult, CallID: anthropicInID(b.ToolUseID), Text: out, Images: images, IsError: b.IsError, Loads: toolRefs(b.Content), block: true})
+					out, images, audio := toolOutput(b.Content)
+					msg.Parts = append(msg.Parts, Part{Kind: ToolResult, CallID: anthropicInID(b.ToolUseID), Text: out, Images: images, Audio: audio, IsError: b.IsError, Loads: toolRefs(b.Content), block: true})
 				case "thinking":
 					msg.Parts = append(msg.Parts, Part{Kind: Thinking, Text: b.Thinking, Signature: b.Signature, block: true})
 				case "redacted_thinking":
@@ -286,13 +286,32 @@ func readAnthropic(body []byte, clientMarks, facts bool) (*Request, error) {
 	} else if th != nil && (th.Type == "enabled" || th.Type == "adaptive") {
 		r.Thinking = true
 		r.Effort = effortOfBudget(th.BudgetTokens)
-		if oc := a.OutputConfig; oc != nil {
-			if e := effortOf(oc.Effort); e != "" {
-				r.Effort = e
-			}
+		if oc := a.OutputConfig; oc != nil && effortOf(oc.Effort) != "" {
+			r.Effort = effortOf(oc.Effort)
+		} else if e := turnEffort(body); e != "" {
+			// the level of the turn, kept in a message of its own (Claude
+			// Desktop's and Claude Code's {role: "system"} message with an
+			// output_config), is the one picked; the budget beside it is
+			// only nearest to it (a High asked as 31999 read as Max)
+			r.Effort = e
 		}
 	}
 	return r, nil
+}
+
+// turnEffort is the last effort a message of an Anthropic request carries
+// in its own output_config; "" when none does.
+func turnEffort(body []byte) string {
+	if !bytes.Contains(body, []byte(`"output_config"`)) {
+		return ""
+	}
+	last := ""
+	for _, e := range gjson.GetBytes(body, "messages.#.output_config.effort").Array() {
+		if v := effortOf(e.String()); v != "" {
+			last = v
+		}
+	}
+	return last
 }
 
 // thinkingOffUnlessAsked says thinking is off when the request doesn't
@@ -536,7 +555,11 @@ func adaptiveThinking(body []byte) []byte {
 		thinking["display"] = d.Value()
 	}
 	fields := map[string]any{"thinking": thinking}
-	if gjson.GetBytes(body, "output_config.effort").String() == "" {
+	// a level a turn's message carries is the one asked: a top-level effort
+	// made of the budget would be read first by the next blackpie, and by
+	// parseAnthropicRequest, over it (a High asked as 31999 went on as max;
+	// DIYgod on X)
+	if gjson.GetBytes(body, "output_config.effort").String() == "" && turnEffort(body) == "" {
 		if e := effortOfBudget(int(th.Get("budget_tokens").Int())); e != "" {
 			if e == "xhigh" {
 				e = "max" // a budget can't tell xhigh from max (budgetOf), and 4.6 has no xhigh
@@ -636,7 +659,7 @@ func thinkingOffAsTaken(body []byte, path string) []byte {
 		model = path
 	}
 	rule := thinkingOffOf(model)
-	effort := gjson.GetBytes(body, "output_config.effort").String()
+	effort := outputConfigEffort(body) // a turn's own level counts too
 	aboveHigh := effort == "xhigh" || effort == "max"
 	var thinking map[string]any // nil: left out
 	effortTo := ""
@@ -720,8 +743,11 @@ func withBetweenTools(body []byte) ([]byte, bool) {
 		return nil, false
 	}
 	fields := map[string]any{"thinking": map[string]any{"type": "between_tools"}}
-	if e := gjson.GetBytes(body, "output_config.effort").String(); e == "xhigh" || e == "max" {
+	if e := outputConfigEffort(body); e == "xhigh" || e == "max" {
 		oc, _ := gjson.GetBytes(body, "output_config").Value().(map[string]any)
+		if oc == nil {
+			oc = map[string]any{}
+		}
 		oc["effort"] = "high"
 		fields["output_config"] = oc
 	}
@@ -783,8 +809,10 @@ func hasSampling(body []byte) bool {
 
 // samplingDeprecated is a Claude refusing a sampling parameter, as Haiku
 // 5.5 does: "`temperature` is deprecated for this model." (and `top_p`,
-// `top_k`).
-var samplingDeprecated = lazyre.New("(?i)\\b(?:temperature|top_p|top_k)`?\\W+is (?:deprecated|not supported) for this model")
+// `top_k`), or an upstream in OpenAI's words, as Copilot answers its Auto
+// pick: "Unsupported parameter: 'temperature' is not supported with this
+// model." (plugins#2053).
+var samplingDeprecated = lazyre.New("(?i)\\b(?:temperature|top_p|top_k)`?\\W+is (?:deprecated|not supported) (?:for|with) this model")
 
 // withoutSampling is body without temperature, top_p and top_k; false
 // when it has none of them.
@@ -1175,6 +1203,9 @@ func pairToolBlocks(msgs []aMessage) []aMessage {
 					open[b.ID] = true
 				}
 			}
+			// words written after a call go before it (callsLast): a
+			// Responses turn's message item after its function_call
+			m.Content = blocksCallsLast(m.Content)
 			out = append(out, m)
 			continue
 		}
@@ -1208,6 +1239,36 @@ func pairToolBlocks(msgs []aMessage) []aMessage {
 	return out
 }
 
+// blocksCallsLast is callsLast for a built message's blocks: the ones
+// after its first call that are neither a call nor thinking go before
+// that call, an empty text block left out; blocks with none such come
+// back as they are.
+func blocksCallsLast(blocks []aBlock) []aBlock {
+	var head, calls []aBlock
+	called, moved := false, false
+	for _, b := range blocks {
+		switch {
+		case b.Type == "tool_use":
+			called = true
+			calls = append(calls, b)
+		case !called:
+			head = append(head, b)
+		case b.Type == "thinking" || b.Type == "redacted_thinking":
+			calls = append(calls, b)
+		default:
+			moved = true
+			if b.Type == "text" && strings.TrimSpace(b.Text) == "" {
+				continue
+			}
+			head = append(head, b)
+		}
+	}
+	if !moved {
+		return blocks
+	}
+	return append(head, calls...)
+}
+
 // resultSaid is what a tool_result that answers no call keeps: its text as
 // a text block, its images beside it as they came.
 func resultSaid(b aBlock) []aBlock {
@@ -1225,27 +1286,29 @@ func resultSaid(b aBlock) []aBlock {
 	return []aBlock{{Type: "text", Text: "Tool result received."}}
 }
 
-// anthropicDecoder leaves out the blocks of Anthropic's own server tools —
-// a web search it ran — whose input is no call of the client's. A
-// tool_use block whose start carries its whole input, as a relay in front
-// of another vendor's model may send it with no input_json_delta after
+// anthropicDecoder keeps Anthropic's own web searches as search events,
+// never calls of the client's. A tool_use block whose start carries its
+// whole input, as a relay in front of another vendor's model may send it
+// with no input_json_delta after
 // (蓝猫 on Discord), keeps that input; Anthropic's own start has an empty
 // one, its deltas after.
 type anthropicDecoder struct {
 	server map[int]bool
-	whole  map[int]bool // the tool_use blocks whose start carried their input
+	whole  map[int]bool // the blocks whose start carried their input
+	// Inputs are accumulated by block index, then matched to results by
+	// the server tool's id, which may arrive after another search's call
+	searchInputs map[int]*strings.Builder
+	searches     map[string]*strings.Builder
 }
 
 func (d *anthropicDecoder) decode(data string, emit func(Event)) error {
 	var ev struct {
 		Type         string `json:"type"`
 		Index        int    `json:"index"`
-		ContentBlock struct {
-			Type  string          `json:"type"`
-			Input json.RawMessage `json:"input"`
-		} `json:"content_block"`
-		Delta struct {
-			Type string `json:"type"`
+		ContentBlock aBlock `json:"content_block"`
+		Delta        struct {
+			Type        string `json:"type"`
+			PartialJSON string `json:"partial_json"`
 		} `json:"delta"`
 	}
 	if decodeJSON([]byte(data), &ev) == nil {
@@ -1253,6 +1316,44 @@ func (d *anthropicDecoder) decode(data string, emit func(Event)) error {
 		case "content_block_start":
 			d.server[ev.Index] = ev.ContentBlock.Type == "server_tool_use"
 			d.whole[ev.Index] = false
+			delete(d.searchInputs, ev.Index)
+			if b := ev.ContentBlock; b.Type == "server_tool_use" && b.Name == "web_search" && b.ID != "" {
+				if d.searches == nil {
+					d.searchInputs = map[int]*strings.Builder{}
+					d.searches = map[string]*strings.Builder{}
+				}
+				input := &strings.Builder{}
+				if fullInput(b.Input) {
+					input.Write(b.Input)
+					d.whole[ev.Index] = true
+				}
+				d.searchInputs[ev.Index], d.searches[b.ID] = input, input
+			}
+			if b := ev.ContentBlock; b.Type == "web_search_tool_result" {
+				input := d.searches[b.ToolUseID]
+				delete(d.searches, b.ToolUseID)
+				if input == nil {
+					return nil
+				}
+				var query struct {
+					Query string `json:"query"`
+				}
+				var results []struct {
+					Type string `json:"type"`
+					Hit
+				}
+				if decodeJSON([]byte(input.String()), &query) != nil || decodeJSON(b.Content, &results) != nil || results == nil {
+					return nil // an error result is no completed search
+				}
+				hits := make([]Hit, 0, len(results))
+				for _, r := range results {
+					if r.Type == "web_search_result" && r.URL != "" {
+						hits = append(hits, r.Hit)
+					}
+				}
+				emit(Event{Kind: KSearch, Text: query.Query, Hits: hits})
+				return nil
+			}
 			if ev.ContentBlock.Type == "tool_use" && fullInput(ev.ContentBlock.Input) {
 				if err := decodeAnthropic(data, emit); err != nil {
 					return err
@@ -1263,6 +1364,12 @@ func (d *anthropicDecoder) decode(data string, emit func(Event)) error {
 			}
 		case "content_block_delta", "content_block_stop":
 			if d.server[ev.Index] {
+				if input := d.searchInputs[ev.Index]; input != nil && !d.whole[ev.Index] && ev.Delta.Type == "input_json_delta" {
+					input.WriteString(ev.Delta.PartialJSON)
+				}
+				if ev.Type == "content_block_stop" {
+					delete(d.searchInputs, ev.Index)
+				}
 				return nil
 			}
 			if d.whole[ev.Index] && ev.Delta.Type == "input_json_delta" {
@@ -1376,6 +1483,9 @@ func decodeAnthropic(data string, emit func(Event)) error {
 		emit(Event{Kind: KUsage, Usage: ev.Usage.usage(), SafeguardResults: review, StopDetails: stopDetails(ev.Delta.StopDetails)})
 	case "error":
 		code, status, said := filterRefused(data)
+		if status == 0 {
+			status = namedEventStatus(data)
+		}
 		emit(Event{Kind: KError, Text: cmp.Or(ev.Error.Message, ev.Error.Type, streamErrorText(data)), Code: code, Status: status, Said: said})
 	}
 	return nil
@@ -1436,7 +1546,7 @@ func stopFromAnthropic(s string) string {
 		return "tool"
 	case "length":
 		return "length"
-	case "refusal", "content_filter":
+	case "refusal", "content_filter", "content-filter":
 		return "filter"
 	}
 	return "stop"

@@ -19,6 +19,7 @@ import (
 
 	"github.com/hmjz100/blackpie/internal/catalog"
 	"github.com/hmjz100/blackpie/internal/codexcat"
+	"github.com/hmjz100/blackpie/internal/proc"
 	"github.com/hmjz100/blackpie/internal/testenv"
 )
 
@@ -86,6 +87,11 @@ func isolate(t testing.TB) {
 	oldCodexKeychain, oldCodexHere := codexKeychain, codexKeychainHere
 	codexKeychain = &fakeKeychain{}
 	resetCodexKeychain()
+	// nor agy's keyring or the machine's running agy / Antigravity app
+	stopAgyGuard()
+	oldAgyKeyring, oldAgyFamily := agyKeyringHere, agyFamily
+	agyKeyringHere = func() (agyKeyring, error) { return nil, errors.New("no system keyring in tests") }
+	agyFamily = func(context.Context) ([]proc.Kin, error) { return nil, nil }
 	// a test's keychain answers at once: however loaded the machine, a
 	// read isn't taken for one waiting on a prompt
 	oldHold := keychainHold
@@ -108,9 +114,11 @@ func isolate(t testing.TB) {
 	codexSavedAsked.m = map[string]time.Time{}
 	codexSavedAsked.Unlock()
 	t.Cleanup(func() {
+		stopAgyGuard()
 		claudeKeychain, claudeBase, claudeExecutable = oldKeychain, oldBase, oldExe
 		DevinExecutable = oldDevin
 		codexKeychain, codexKeychainHere = oldCodexKeychain, oldCodexHere
+		agyKeyringHere, agyFamily = oldAgyKeyring, oldAgyFamily
 		keychainHold = oldHold
 		resetCodexKeychain()
 		forgetClaudeCredential()

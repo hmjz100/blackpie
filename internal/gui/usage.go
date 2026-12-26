@@ -2,6 +2,7 @@ package gui
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -15,6 +16,7 @@ import (
 
 	"github.com/hmjz100/blackpie/internal/agent"
 	"github.com/hmjz100/blackpie/internal/edit"
+	"github.com/hmjz100/blackpie/internal/gateway"
 	"github.com/hmjz100/blackpie/internal/provider"
 	"github.com/hmjz100/blackpie/internal/sessions"
 	"github.com/hmjz100/blackpie/internal/settings"
@@ -65,25 +67,62 @@ func csvStamp(p usage.Period, day string, now time.Time) string {
 // contentJSON is what was said in a request, or why it can't be told.
 type contentJSON struct {
 	Found bool `json:"found"`
-	// Why not: "session" (the request named none), "agent" (blackpie reads the session
-	// files of Claude Code, Claude Desktop and Codex only), "missing" (the files have no
-	// such call: deleted, moved, or not written yet) or "read" (the file wouldn't read)
-	Why   string `json:"why,omitempty"`
-	Model string `json:"model,omitempty"`
+	// Why not: "session" (the request named none, and none of agy's steps
+	// is its alone), "agent" (its agent's files don't say what was said in
+	// one call: Readers names the agents whose do, and Sessions says its
+	// whole conversations are on the Sessions page), "off" (reading its
+	// agent's session files is turned off), "missing" (the files have no
+	// such call: deleted, moved, or not written yet) or "read" (the file
+	// wouldn't read)
+	Why      string   `json:"why,omitempty"`
+	Readers  []string `json:"readers,omitempty"`
+	Sessions bool     `json:"sessions,omitempty"`
+	// Session: the conversation an agy request the gateway logged, which
+	// names none, was found in
+	Session string `json:"session,omitempty"`
+	Model   string `json:"model,omitempty"`
 	sessions.Content
 }
 
+// contentReaders are the names of the agents whose session files say
+// what was said in each request (sessions.ContentAgents), as the pages
+// name them.
+func contentReaders() []string {
+	names := map[string]string{}
+	for _, a := range agent.Clients() {
+		names[a.ID] = a.Name
+	}
+	var out []string
+	for _, id := range sessions.ContentAgents() {
+		out = append(out, cmp.Or(names[id], id))
+	}
+	return out
+}
+
 // requestContent finds the call a request is in its agent's session files and reads it.
-func requestContent(agent, session string, from, to, at time.Time) contentJSON {
+// tokens are a gateway request's counts: agy sends no session header, so
+// its request is found by them (sessions.FindAgyStep), as usage pairs it.
+func requestContent(agent, session string, from, to, at time.Time, tokens sessions.Tokens) contentJSON {
 	out := contentJSON{Content: sessions.Content{Input: []sessions.Part{}, Output: []sessions.Part{}}}
+	// an agy request the gateway logged; the Antigravity app's gateway
+	// serves an agy with no row of its own (usage's agyGateway)
+	agyStep := session == "" && (agent == "agy" || agent == "antigravity")
 	switch {
-	case session == "":
+	case session == "" && !agyStep:
 		out.Why = "session"
-	case agent != "claude" && agent != "claude-desktop" && agent != "codex":
-		out.Why = "agent"
+	case !agyStep && !sessions.HasContent(agent):
+		out.Why, out.Readers, out.Sessions = "agent", contentReaders(), sessions.HasTranscript(agent)
+	case !agyStep && !sessions.Reads(agent):
+		out.Why = "off"
 	default:
-		c, ok := sessions.FindCall(session, from, to, at)
-		if !ok {
+		var c sessions.Call
+		var ok bool
+		if agyStep {
+			if c, ok = sessions.FindAgyStep(at, tokens); !ok {
+				out.Why = "session"
+				break
+			}
+		} else if c, ok = sessions.FindCall(session, from, to, at); !ok {
 			out.Why = "missing"
 			break
 		}
@@ -93,6 +132,9 @@ func requestContent(agent, session string, from, to, at time.Time) contentJSON {
 			break
 		}
 		out.Found, out.Model, out.Content = true, c.Model, content
+		if agyStep {
+			out.Session = c.Session
+		}
 	}
 	return out
 }
@@ -100,7 +142,12 @@ func requestContent(agent, session string, from, to, at time.Time) contentJSON {
 func usageRoutes(mux *http.ServeMux, w Windows) {
 	mux.HandleFunc("GET /api/usage", coldTurn(func(rw http.ResponseWriter, r *http.Request) {
 		// the days and hours of the reader's zone, which the page names
-		writeJSON(rw, usageState(periodOf(r.URL.Query().Get("period")), usageapi.ZoneOf(r)))
+		p, zone := periodOf(r.URL.Query().Get("period")), usageapi.ZoneOf(r)
+		if src := r.URL.Query().Get("source"); src == "all" || src == "direct" {
+			writeJSON(rw, usageapi.PageInSource(p, zone, src))
+			return
+		}
+		writeJSON(rw, usageState(p, zone))
 	}))
 	// the providers a deleted one's calls can be merged into: those there
 	// are now and shown, by name
@@ -182,6 +229,18 @@ func usageRoutes(mux *http.ServeMux, w Windows) {
 		limit, _ := strconv.Atoi(q.Get("limit"))
 		writeJSON(rw, ledgerPage(periodOf(q.Get("period")), ledgerFilter(r), offset, limit))
 	}))
+	// the MCP tool calls blackpie saw over a period (24h, 7d, 30d), by server
+	// and tool: the Library's MCP page counts each server's from it, and
+	// its activity view draws it
+	mux.HandleFunc("GET /api/usage/mcp", coldTurn(func(rw http.ResponseWriter, r *http.Request) {
+		writeJSON(rw, usage.MCPActivityOf(r.URL.Query().Get("period"), time.Now()))
+	}))
+	// the gateway's bytes up and down so far and its requests in flight,
+	// which the Requests read a moment apart for how fast its traffic flows
+	// now; {} when another blackpie serves the gateway
+	mux.HandleFunc("GET /api/usage/traffic", func(rw http.ResponseWriter, r *http.Request) {
+		writeJSON(rw, trafficNow())
+	})
 	// the heatmap (#1369): the last 53 weeks a day each, of the requests the
 	// page's filters keep, read from the same index as the page
 	mux.HandleFunc("GET /api/usage/heatmap", coldTurn(func(rw http.ResponseWriter, r *http.Request) {
@@ -204,7 +263,10 @@ func usageRoutes(mux *http.ServeMux, w Windows) {
 		if err != nil {
 			at = to
 		}
-		writeJSON(rw, requestContent(q.Get("agent"), q.Get("session"), from, to, at))
+		// a gateway request's counts, for one that names no session
+		n := func(k string) int { v, _ := strconv.Atoi(q.Get(k)); return v }
+		tokens := sessions.Tokens{Input: n("in"), Output: n("out"), CacheRead: n("cache_read"), CacheWrite: n("cache_write")}
+		writeJSON(rw, requestContent(q.Get("agent"), q.Get("session"), from, to, at, tokens))
 	})
 	// the same CSV to a browser (blackpie web), which saves it itself
 	mux.HandleFunc("GET /api/usage/requests.csv", func(rw http.ResponseWriter, r *http.Request) {
@@ -278,6 +340,9 @@ func usageRoutes(mux *http.ServeMux, w Windows) {
 		qs = usage.WithWindowHolds(qs, usage.Clock())
 		// and when each began, for its Pace number (fflake33)
 		qs = provider.WithWindowStarts(qs, usage.Clock())
+		// and which are of an account turned off or paused, for the tray
+		// panel and the accounts' strip to leave out (蛋仔 on Discord)
+		qs = provider.WithAccountsOff(qs)
 		// and which the menu bar can show, by kind, for Settings to pick
 		// among (settings.TrayWindows)
 		qs = withTrayKinds(qs)
@@ -300,7 +365,7 @@ func usageRoutes(mux *http.ServeMux, w Windows) {
 		ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
 		defer cancel()
 		provider.RefreshUsage(ctx, id, r.URL.Query().Get("user"))
-		writeJSON(rw, withTrayKinds(provider.WithWindowStarts(usage.WithWindowHolds(provider.InProviderOrder(provider.WithCheckins(provider.Quotas(ctx))), usage.Clock()), usage.Clock())))
+		writeJSON(rw, withTrayKinds(provider.WithAccountsOff(provider.WithWindowStarts(usage.WithWindowHolds(provider.InProviderOrder(provider.WithCheckins(provider.Quotas(ctx))), usage.Clock()), usage.Clock()))))
 	})
 	// WorkBuddy's daily check-in pressed now, from the Usage card, for
 	// each account not in yet today, as `blackpie accounts checkin` does; the
@@ -414,4 +479,21 @@ func usageRoutes(mux *http.ServeMux, w Windows) {
 		}
 		writeJSON(rw, out)
 	})
+}
+
+// trafficJSON is the gateway's bytes so far (gateway.Traffic) with its
+// requests in flight; all left out when this process serves no gateway.
+type trafficJSON struct {
+	*gateway.Traffic
+	Requests *int `json:"requests,omitempty"`
+}
+
+// trafficNow is what /api/usage/traffic answers.
+func trafficNow() trafficJSON {
+	gw := served.Load()
+	if gw == nil {
+		return trafficJSON{}
+	}
+	t, n := gw.Traffic(), gw.Busy().Requests
+	return trafficJSON{Traffic: &t, Requests: &n}
 }

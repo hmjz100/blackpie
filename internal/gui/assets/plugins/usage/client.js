@@ -19,6 +19,7 @@ blackpie.plugin("usage", (ctx) => {
   <div class="usage-head">
     <div class="segs" id="usageTab"></div>
     <div class="segs" id="period"></div>
+    <div class="segs" id="usageSource" hidden></div>
     <div class="segs" id="sessRange" hidden></div>
     <span class="ctx-range" id="ctxRange" hidden></span>
     <button class="usage-range-menu" id="usageRangeMenu" type="button" aria-haspopup="menu" hidden></button>
@@ -30,6 +31,23 @@ blackpie.plugin("usage", (ctx) => {
     <span class="usage-cost" id="usageCost"></span>
   </div>
   <div class="usage-pane" id="usagePane">
+    <section class="usage-ov" id="usageOv" hidden>
+      <div class="usage-ov-strip" id="usageOvStrip"></div>
+    </section>
+    <section class="stats" id="stats"></section>
+    <section class="usage-analytics" id="usageAnalytics" hidden>
+      <div class="ua-head">
+        <div class="segs" id="uaMetric"></div>
+        <span class="grow"></span>
+        <div class="segs" id="uaDim"></div>
+        <button class="ua-toggle" id="uaToggle" type="button" aria-expanded="true"></button>
+      </div>
+      <div class="ua-body" id="uaBody">
+        <div class="chart ua-chart" id="chart"></div>
+        <div class="ua-list" id="uaList"></div>
+        <div class="us-hid" id="usageAgentsHid" hidden><button class="text us-hidline" type="button" aria-expanded="false"></button><div class="list" hidden></div></div>
+      </div>
+    </section>
     <div class="row-head quota-head" id="quotaHead" hidden>
       <span class="label" data-t>Allowances</span>
       <span class="grow"></span>
@@ -37,21 +55,11 @@ blackpie.plugin("usage", (ctx) => {
       <button class="text rt-mask" id="usageMask" aria-pressed="false" data-tt="Mask the accounts on this page — email addresses and account names — for a screenshot to share"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9.9 4.2A10.4 10.4 0 0 1 12 4c6.5 0 10 8 10 8a17.6 17.6 0 0 1-2.2 3.2M6.6 6.6C3.9 8.4 2 12 2 12s3.5 8 10 8a9.7 9.7 0 0 0 5.4-1.6M9.9 9.9a3 3 0 0 0 4.2 4.2M2 2l20 20"/></svg><span data-t>Hide accounts</span></button>
       <div class="segs" id="quotaMode" hidden></div>
       <div class="segs" id="quotaLayout" hidden></div>
+      <button class="sess-pick quota-style-pick" id="quotaStyle" type="button" hidden></button>
     </div>
     <section class="subscription-usage" id="subscriptionUsage"></section>
     <div class="us-hid" id="quotaHid" hidden><button class="text us-hidline" type="button" aria-expanded="false"></button><div class="list" hidden></div></div>
-    <p class="usage-note" id="usageScope" data-t>Gateway calls only; session-log calls are in Requests. Local rejections are excluded from totals.</p>
-    <section class="stats" id="stats"></section>
-    <section class="chart" id="chart"></section>
-    <div class="row-head"><button class="fold" type="button" data-fold="agents" aria-expanded="true" aria-controls="usageAgents"><span class="label" data-t>Agents</span></button></div>
-    <div class="list" id="usageAgents"></div>
-    <div class="us-hid" id="usageAgentsHid" hidden><button class="text us-hidline" type="button" aria-expanded="false"></button><div class="list" hidden></div></div>
-    <div class="row-head"><button class="fold" type="button" data-fold="models" aria-expanded="true" aria-controls="usageModels"><span class="label" data-t>Models</span></button></div>
-    <div class="list" id="usageModels"></div>
-    <div class="row-head" id="usageAccountsHead" hidden><button class="fold" type="button" data-fold="accounts" aria-expanded="true" aria-controls="usageAccounts"><span class="label" data-t>Accounts</span></button></div>
-    <div class="list" id="usageAccounts" hidden></div>
-    <div class="row-head" id="usageKeysHead" hidden><button class="fold" type="button" data-fold="keys" aria-expanded="true" aria-controls="usageKeys"><span class="label" data-t>Gateway keys</span></button></div>
-    <div class="list" id="usageKeys" hidden></div>
+    <p class="usage-note" id="usageScope"></p>
     <p class="usage-note" id="usageNote"></p>
     <p class="usage-clear"><button class="text" id="usageClear" type="button" hidden><span data-t>Clear all usage…</span></button></p>
     <div class="plugin-slot" data-slot="usage" hidden></div>
@@ -78,16 +86,17 @@ blackpie.plugin("usage", (ctx) => {
       <button class="text" id="ledExport" type="button" title="Save every request listed, all pages, as a CSV file in Downloads" data-tt><span data-t>Export CSV</span></button>
     </div>
     <div class="fx-sum" id="ledSumCard">
-      <div class="led-strip led-vias" id="ledVia" hidden></div>
       <div class="led-head fx-sum-head">
+        <div class="led-vias" id="ledVia" hidden></div>
         <p class="led-sum" id="ledSum"></p>
         <span class="grow"></span>
         <span class="led-arch" id="ledArchive"></span>
-        <button class="fx-fold" id="ledTrendToggle" type="button" aria-expanded="false" aria-controls="ledTrendBody"><span data-t>Trend and analysis</span><i aria-hidden="true"></i></button>
       </div>
       <div class="fx-sum-body" id="ledTrendBody" hidden>
         <div class="led-dash" id="ledDash" hidden>
           <div class="led-strip" id="ledKpi"></div>
+          <div class="led-traffic" id="ledTraffic" hidden></div>
+          <section class="led-up" id="ledUp" hidden></section>
           <section class="led-trend">
             <div class="led-bar">
               <div class="segs" id="ledMetric"></div>
@@ -114,6 +123,7 @@ blackpie.plugin("usage", (ctx) => {
         </section>
       </div>
     </div>
+    <section class="led-speed" id="ledTools" hidden></section>
     <div class="led-table">
       <div class="led-wrap" id="ledWrap"></div>
       <div class="led-hscroll" id="ledHScroll" hidden><div></div></div>

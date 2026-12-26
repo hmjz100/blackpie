@@ -3,6 +3,7 @@ package update
 import (
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -18,14 +19,16 @@ func writeFile(t *testing.T, path, body string) {
 }
 
 // pacman's local database as the AUR's blackpie-bin 0.1.2342-1 leaves it
-// (its PKGBUILD installs /usr/bin/blackpie), beside a package that doesn't
-// own blackpie.
+// (its PKGBUILD installs /usr/bin/blackpie), beside this fork's blackpie-bin
+// (/usr/bin/blackpie) and a package that owns neither.
 func pacmanRoot(t *testing.T) string {
 	root := t.TempDir()
 	local := filepath.Join(root, "var/lib/pacman/local")
 	writeFile(t, filepath.Join(local, "ALPM_DB_VERSION"), "9\n")
 	writeFile(t, filepath.Join(local, "bash-5.3.3-2/files"), "%FILES%\nusr/\nusr/bin/\nusr/bin/bash\nusr/bin/sh\n\n%BACKUP%\netc/bash.bashrc\t0b5ab6a3\n")
 	writeFile(t, filepath.Join(local, "bash-5.3.3-2/desc"), "%NAME%\nbash\n\n%VERSION%\n5.3.3-2\n")
+	writeFile(t, filepath.Join(local, "blackpie-bin-0.1.2342-1/files"), "%FILES%\nusr/\nusr/bin/\nusr/bin/blackpie\nusr/share/\nusr/share/applications/\nusr/share/applications/blackpie.desktop\nusr/share/icons/hicolor/256x256/apps/blackpie.png\nusr/share/licenses/blackpie-bin/LICENSE\n\n")
+	writeFile(t, filepath.Join(local, "blackpie-bin-0.1.2342-1/desc"), "%NAME%\nblackpie-bin\n\n%VERSION%\n0.1.2342-1\n\n%BASE%\nblackpie-bin\n")
 	writeFile(t, filepath.Join(local, "blackpie-bin-0.1.2342-1/files"), "%FILES%\nusr/\nusr/bin/\nusr/bin/blackpie\nusr/share/\nusr/share/applications/\nusr/share/applications/blackpie.desktop\nusr/share/icons/hicolor/256x256/apps/blackpie.png\nusr/share/licenses/blackpie-bin/LICENSE\n\n")
 	writeFile(t, filepath.Join(local, "blackpie-bin-0.1.2342-1/desc"), "%NAME%\nblackpie-bin\n\n%VERSION%\n0.1.2342-1\n\n%BASE%\nblackpie-bin\n")
 	return root
@@ -43,6 +46,15 @@ func TestPackagedByPacman(t *testing.T) {
 	if s := p.Say(); !strings.Contains(s, "pacman") || !strings.Contains(s, "yay -S blackpie-bin") {
 		t.Fatalf("said %q", s)
 	}
+	// this fork's package comes from this fork's pacman repository, so
+	// pacman is what upgrades it
+	m := packagedIn(root, "linux", "/usr/bin/blackpie")
+	if m == nil || m.Manager != "pacman" || m.Package != "blackpie-bin" || m.Command() != "sudo pacman -Syu" {
+		t.Fatalf("/usr/bin/blackpie from blackpie-bin: %+v", m)
+	}
+	if s := m.Say(); !strings.Contains(s, "sudo pacman -Syu") || strings.Contains(s, "yay") {
+		t.Fatalf("said %q", s)
+	}
 	// /bin is /usr/bin on Arch: the same file
 	if p := packagedIn(root, "linux", "/bin/blackpie"); p == nil || p.Package != "blackpie-bin" {
 		t.Fatalf("/bin/blackpie: %+v", p)
@@ -57,6 +69,38 @@ func TestPackagedByPacman(t *testing.T) {
 	// not Linux: pacman's files aren't read
 	if p := packagedIn(root, "darwin", "/usr/bin/blackpie"); p != nil {
 		t.Fatalf("darwin: %+v", p)
+	}
+}
+
+// A machine that installed the terminal build has only blackpie-cli-bin for
+// /usr/bin/blackpie: the two packages conflict, so a root holds one of them.
+func TestPackagedByPacmanForkCli(t *testing.T) {
+	root := t.TempDir()
+	local := filepath.Join(root, "var/lib/pacman/local")
+	writeFile(t, filepath.Join(local, "blackpie-cli-bin-0.1.2342-1/files"), "%FILES%\nusr/\nusr/bin/\nusr/bin/blackpie\n\n")
+	writeFile(t, filepath.Join(local, "blackpie-cli-bin-0.1.2342-1/desc"), "%NAME%\nblackpie-cli-bin\n\n%VERSION%\n0.1.2342-1\n")
+	p := packagedIn(root, "linux", "/usr/bin/blackpie")
+	if p == nil || p.Package != "blackpie-cli-bin" || p.Command() != "sudo pacman -Syu" {
+		t.Fatalf("%+v", p)
+	}
+	if s := p.Say(); strings.Contains(s, "yay") || strings.Contains(s, "paru") {
+		t.Fatalf("said %q", s)
+	}
+	// an AUR or local package outside this fork's pacman repository (such as
+	// blackpie-git) is still told to use its AUR helper, not pacman -Syu
+	gitPkg := &Packaged{Manager: "pacman", Package: "blackpie-git"}
+	if gitPkg.Command() != "yay -S blackpie-git" || !strings.Contains(gitPkg.Say(), "paru") {
+		t.Fatalf("blackpie-git: cmd=%q say=%q", gitPkg.Command(), gitPkg.Say())
+	}
+}
+
+// Every package's file list is read only when no known name owns the
+// binary, so the ones that can come first.
+func TestKnownFirst(t *testing.T) {
+	got := knownFirst([]string{"zlib-1.3.1-2", "blackpie-cli-bin-0.1.1-1", "bash-5.3.3-2", "blackpie-bin-0.1.2-1"})
+	want := []string{"blackpie-cli-bin-0.1.1-1", "blackpie-bin-0.1.2-1", "zlib-1.3.1-2", "bash-5.3.3-2"}
+	if !slices.Equal(got, want) {
+		t.Fatalf("knownFirst: %q", got)
 	}
 }
 

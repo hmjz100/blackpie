@@ -19,10 +19,12 @@ import (
 	"github.com/hmjz100/blackpie/internal/catalog"
 	"github.com/hmjz100/blackpie/internal/claudebridge"
 	"github.com/hmjz100/blackpie/internal/claudetui"
+	"github.com/hmjz100/blackpie/internal/coderun"
 	"github.com/hmjz100/blackpie/internal/codexrelay"
 	"github.com/hmjz100/blackpie/internal/davsync"
 	"github.com/hmjz100/blackpie/internal/gateway"
 	"github.com/hmjz100/blackpie/internal/imagemcp"
+	"github.com/hmjz100/blackpie/internal/library"
 	"github.com/hmjz100/blackpie/internal/netproxy"
 	"github.com/hmjz100/blackpie/internal/notices"
 	"github.com/hmjz100/blackpie/internal/pluginrt"
@@ -31,6 +33,7 @@ import (
 	"github.com/hmjz100/blackpie/internal/provider"
 	"github.com/hmjz100/blackpie/internal/sessions"
 	"github.com/hmjz100/blackpie/internal/settings"
+	"github.com/hmjz100/blackpie/internal/shortcut"
 	"github.com/hmjz100/blackpie/internal/tui"
 	"github.com/hmjz100/blackpie/internal/update"
 )
@@ -72,6 +75,7 @@ const usage = `blackpie — one place to pick every agent's model
   blackpie webdav [on <address>|set k=v…|now|off]      the same, kept the same on every computer through a WebDAV folder (blackpie webdav help)
   blackpie s3 [on s3://<bucket>[/<prefix>]|set k=v…|now|off]   the same through an S3-compatible bucket: AWS, R2, B2, MinIO… (blackpie s3 help)
   blackpie github [on github://<owner>/<repo>[/<folder>]|set k=v…|now|off]   the same in an encrypted GitHub repository (blackpie github help)
+  blackpie azure [on https://<account>.blob.core.windows.net/<container>|set k=v…|now|off]   the same in an Azure Blob Storage container (blackpie azure help)
 
   blackpie library [sync|instructions|mcp|skill]   the instructions, MCP servers and skills written into every agent (blackpie library help)
 
@@ -88,7 +92,7 @@ const usage = `blackpie — one place to pick every agent's model
   blackpie visible [<agent> <family|provider|group>,… | all | --only-picked | --show-new]
                                   which models an agent is shown: families (blackpie provider/group set <id> family=…),
                                   or only the models ticked for it, a new one off until it is ticked
-  blackpie search [add <api> <key>|rm <api>]   Tavily, Brave, Exa, Firecrawl, You.com, DeepSeek, Doubao Search (Volcengine), Yuanbao Search (Tencent Cloud) or SearXNG for web search when no provider can search
+  blackpie search [add <api> <key>|rm <api>]   Tavily, Brave, Exa, Firecrawl, You.com, DeepSeek, Ollama, Doubao Search (Volcengine), Yuanbao Search (Tencent Cloud), Jina, Context.dev or SearXNG for web search when no provider can search
   blackpie groups                   routing groups: several models agents pick as one, group/<id>
   blackpie group add <name> models=<m1>,<m2> [routing=smart|order|rotate|usage|pace|weight|free|fast|cheap|drain] [stays=auto|session|turn|off]
   blackpie group <id> | set <id> k=v… | rm <id>   show, change or remove one (blackpie group help for more)
@@ -97,6 +101,8 @@ const usage = `blackpie — one place to pick every agent's model
   blackpie accounts add copilot [--host <name>.ghe.com]   one more Copilot account, on github.com or an enterprise's GHE.com
   blackpie accounts discovery [on|off]   read agents' sign-ins (default on; BLACKPIE_NO_ACCOUNTS=1 disables too)
   blackpie accounts import <codex|claude|antigravity|factory> <file>... [--yes]   bring in accounts from other tools' files (Codex's auth.json, Cockpit Tools, CLIProxyAPI, Sub2API, claude-swap); the tool a ChatGPT or Claude file came from is signed out of it
+  blackpie accounts import codex <file>... --access-only   keep each ChatGPT account with its access token only: never renewed, so the tool it came from stays signed in
+  blackpie accounts access-only codex <email> [on|off]   keep a ChatGPT account access token only, or let blackpie renew its sign-in again
   blackpie accounts switch <agent> <email|name>   sign the agent in to another of them by email or alias
   blackpie accounts switch <claude|codex> next   the next account with room, or the one with the most left
   blackpie accounts refresh         renew the saved ChatGPT and Claude sign-ins now (the gateway does it every 8 days)
@@ -144,6 +150,11 @@ const usage = `blackpie — one place to pick every agent's model
   blackpie sessions --days N|today|all [--model <m>] [--folder <f>] [--json]
                                   what every session spent, day by day, with the top models and folders (7 days)
   blackpie sessions read [on|off all|<agent>…]   which agents' session history blackpie may read (none until allowed)
+  blackpie sessions search <words…> [--agent <a>] [--days N|today|all] [--limit N] [--json]
+                                  every agent's sessions that said those words, newest first, with where
+  blackpie sessions show <agent:id> [--find <words>] [--from N] [--max-chars N] [--full] [--json]
+                                  one session's conversation as text, from where the words were said;
+                                  --full gives each message whole (cut at 8000 characters otherwise)
   blackpie quota [<provider>] [--json]  what is left of every subscription, plan and key balance
   blackpie quota wait <provider|account> [--timeout <d>] [--quiet]
                                   block until that subscription (any of its accounts) or account has allowance again
@@ -176,6 +187,11 @@ var (
 
 // Main runs blackpie with os.Args, at the version the build was stamped with.
 func Main(v string) {
+	if coderun.Helping() {
+		// internal: a browser run script, in a process of its own; it reads
+		// and writes no file of blackpie's
+		os.Exit(coderun.Main())
+	}
 	version = v
 	// before anything reads or writes a file: no home, or a relative one,
 	// would put the agents' configs and blackpie's keys under the working
@@ -238,11 +254,16 @@ func Main(v string) {
 // runTUI runs the TUI, which quits on Ctrl+C and SIGTERM itself once it
 // has started; it asks CLIs first, and a signal then ends those.
 func runTUI() error {
+	// the terminal closing (SIGHUP) drains the gateway it serves first
+	defer stopGatewayOnSignal(tuiStop)()
 	return tuiRun(ownSignals)
 }
 
 // tuiRun is tui.Run; a var so tests can stand in for it.
 var tuiRun = tui.Run
+
+// tuiStop is tui.StopGateway; a var so tests can stand in for it.
+var tuiStop = tui.StopGateway
 
 // syncAgentsOnChange sets what a catalog change (a provider or group
 // saved, a vendor's list fetched anew) does: the model lists agents keep
@@ -259,7 +280,8 @@ var startUp = func() {
 	// below write the files it may still be writing
 	update.AwaitPredecessor()
 	makeDirs()
-	settings.Migrate()
+	migrated := settings.Migrate()
+	library.RelinkMovedSkills(migrated)
 	// every built-in plugin starts on (plugins.yml), on a new install too
 	if _, err := pluginrt.Settle(); err != nil {
 		fmt.Fprintf(os.Stderr, "blackpie: plugins.yml: %v\n", err)
@@ -294,6 +316,10 @@ func run(args []string) error {
 	// what a shell's agy runs (agy_cli.go): every argument after run is
 	// agy's, --help too, and nothing is moved or started first
 	if ok, err := agyCmd(args); ok {
+		return err
+	}
+	// Claude Blackpie.app (claude_desktop_launch_cli.go), --help too
+	if ok, err := claudeDesktopLaunchCmd(args); ok {
 		return err
 	}
 	// before anything is read, moved or started: --help on any command
@@ -348,6 +374,9 @@ func run(args []string) error {
 			if len(args) > 1 && args[1] == "vision" {
 				return browsermcp.RunVision(args[2:])
 			}
+			if len(args) > 1 && args[1] == "sessions" {
+				return browsermcp.RunSessions(args[2:])
+			}
 			return imagemcp.Run(args[1:])
 		case "claude-mcp-helper": // internal: stdio MCP subprocess spawned by Claude Code
 			return claudebridge.RunMCP(args[1:])
@@ -373,7 +402,12 @@ func run(args []string) error {
 			return codexrelay.Main(args[1:], gateway.CodexRelay())
 		}
 	}
-	startUp()
+	// `blackpie version` and the like answer whatever is in the data folder
+	// (needsData), so they come here with a newer blackpie's too: its files
+	// aren't this one's to move
+	if needsData(args) || !dataUpgraded() {
+		startUp()
+	}
 	// a provider added, edited or removed, or a list fetched anew, reaches
 	// the model lists agents keep in files of their own, behind the save
 	// that changed it (agent.SyncCatalogSoon)
@@ -406,15 +440,27 @@ func run(args []string) error {
 	// something else writing the file fails every session there until
 	// blackpie writes its own list again
 	gateway.WhileServing = append(gateway.WhileServing, agent.KeepDshWired)
+	// and an account stopped for a while used again once its time is up,
+	// the agents on its models wired through blackpie again
+	gateway.WhileServing = append(gateway.WhileServing, func(ctx context.Context) {
+		provider.KeepTimedOffWoken(ctx, agent.SyncCatalogSoon)
+	})
 	// and Cursor Private Inference's variables, which the Mac's launchd
 	// forgets at a restart, for the gateway's address now
 	gateway.WhileServing = append(gateway.WhileServing, agent.KeepCursorLocalEnv)
 	// and Claude Science's daemon, which a restart of the computer ends,
 	// started on the gateway again while it is connected
 	gateway.WhileServing = append(gateway.WhileServing, agent.KeepClaudeScience)
+	// and Antigravity's app on Windows followed into the WSL distro its
+	// language server runs in, which reads its gateway from there
+	gateway.WhileServing = append(gateway.WhileServing, agent.KeepAntigravityWSLFollowed)
+	// and Claude Blackpie.app made again when an older blackpie made it: it
+	// ran Desktop from the user's Claude.app, which then wouldn't open
+	// beside it (baranwang on X)
+	gateway.WhileServing = append(gateway.WhileServing, agent.KeepClaudeBlackpieCurrent)
 	// and the request archive, when it is on, goes to the bucket sync is to
 	gateway.ArchiveBucket = func() (gateway.Putter, bool) {
-		if b, ok := davsync.S3Bucket(); ok {
+		if b, ok := davsync.SyncBucket(); ok {
 			return b, true
 		}
 		return nil, false
@@ -534,6 +580,11 @@ func run(args []string) error {
 	case "restore":
 		return restoreCmd(args[1:])
 	case "uninstall":
+		// Windows' Installed apps: the app's window asks (shortcut.UninstallArgs)
+		if hasGUI && slices.Equal(args, shortcut.UninstallArgs) {
+			gateway.Serves = "app"
+			return runUninstallWindow()
+		}
 		return uninstallCmd(args[1:])
 	case "webdav", "dav":
 		return webdavCmd(args[1:])
@@ -543,6 +594,8 @@ func run(args []string) error {
 		return s3Cmd(args[1:])
 	case "github":
 		return githubCmd(args[1:])
+	case "azure":
+		return azureCmd(args[1:])
 	case "claude-code":
 		return claudeCodeCmd(args[1:])
 	}
@@ -717,7 +770,7 @@ func showField(a *agent.Agent, f *agent.Field) error {
 // took the model they had set away with blackpie's)
 func disconnect(a *agent.Agent) error {
 	before := a.Values()
-	if err := a.Disconnect(); err != nil {
+	if err := a.Leave(); err != nil {
 		return err
 	}
 	now := a.Values()

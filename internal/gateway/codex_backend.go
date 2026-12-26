@@ -595,31 +595,47 @@ func leadFirst(scope, parent string, cands []candidate, pl planned) ([]candidate
 
 // Only native sealed agent tasks need this guidance. Other encrypted_content
 // fields (including ordinary model history) keep their existing handling.
+//
+// It is asked of every Responses request, up to three times, and almost
+// none has an agent message. The input is walked in place (inputItems), not
+// listed, and an item is decoded only when its bytes could spell
+// agent_message: the type's letters and underscore are written as they
+// are or escaped as \uXXXX, so an item with neither can't have that type.
+// Decoding every item cost a long Codex request about 560 KB each time.
 func hasSealedAgentMessage(body []byte) bool {
-	var request map[string]json.RawMessage
-	if decodeJSONView(body, &request) != nil {
+	found := false
+	inputItems(body, func(raw []byte) bool {
+		found = mayBeAgentMessage(raw) && sealedAgentItem(raw)
+		return !found
+	})
+	return found
+}
+
+// mayBeAgentMessage says raw, an input item, holds agent_message as it is
+// or a \u escape that could write one of its characters.
+func mayBeAgentMessage(raw []byte) bool {
+	return bytes.Contains(raw, agentMessageBytes) || bytes.Contains(raw, unicodeEscape)
+}
+
+var agentMessageBytes, unicodeEscape = []byte("agent_message"), []byte(`\u`)
+
+// sealedAgentItem says raw, an input item, is an agent message with a
+// native sealed payload.
+func sealedAgentItem(raw []byte) bool {
+	var item struct {
+		Type    string          `json:"type"`
+		Content json.RawMessage `json:"content"`
+	}
+	if decodeJSONView(raw, &item) != nil || item.Type != "agent_message" {
 		return false
 	}
-	items, isList := inputList(request["input"])
-	if !isList {
-		return false
-	}
-	for _, raw := range items {
-		var item struct {
-			Type    string          `json:"type"`
-			Content json.RawMessage `json:"content"`
+	for _, content := range elementsOf(trimJSON(item.Content)) {
+		var part struct {
+			Type             string `json:"type"`
+			EncryptedContent string `json:"encrypted_content"`
 		}
-		if decodeJSONView(raw, &item) != nil || item.Type != "agent_message" {
-			continue
-		}
-		for _, content := range elementsOf(trimJSON(item.Content)) {
-			var part struct {
-				Type             string `json:"type"`
-				EncryptedContent string `json:"encrypted_content"`
-			}
-			if decodeJSON(content, &part) == nil && part.Type == "encrypted_content" && nativeSealedAgentPayload.MatchString(part.EncryptedContent) {
-				return true
-			}
+		if decodeJSON(content, &part) == nil && part.Type == "encrypted_content" && nativeSealedAgentPayload.MatchString(part.EncryptedContent) {
+			return true
 		}
 	}
 	return false
@@ -978,6 +994,9 @@ func (s *Server) codexUpstream(w http.ResponseWriter, r *http.Request, rest stri
 func (s *Server) codexUpstreamOn(w http.ResponseWriter, r *http.Request, rest string, body []byte, on *provider.Provider) {
 	start := time.Now()
 	usage.Saw(agentOf(r))
+	// Codex's own turns come here from the mux, not through serve: the
+	// row written below sums this call's tries in its own context (#4456)
+	r = r.WithContext(s.countBytes(r.Context()))
 	w0, body0 := w, body // as they came, for the fallbacks (codexFallBack)
 	// Claude's blocks blackpie gave Codex (claudeseal) are Claude's alone:
 	// to OpenAI each item is its summary, as before blackpie carried them
@@ -1038,7 +1057,8 @@ func (s *Server) codexUpstreamOn(w http.ResponseWriter, r *http.Request, rest st
 	captureTitle := false
 	effort := "" // the reasoning Codex asked for, which goes on as it is
 	end := func(status int, msg string, tokens, out int) {}
-	var tools *toolScan // whether the reply calls a tool, for a turn's end
+	var sentPrompt *Prompt // what the body was made of, read at end (upParts)
+	var tools *toolScan    // whether the reply calls a tool, for a turn's end
 	if rest != "/responses" {
 		// no route of its own (a compaction, a memory): recorded alone
 		noteMasked(r, "chat", maskedHits, sentOf(maskedHits, body), 0, "openai", modelOf(body))
@@ -1074,6 +1094,7 @@ func (s *Server) codexUpstreamOn(w http.ResponseWriter, r *http.Request, rest st
 				replyDigest = titleReplyDigest(titleReply.buf.Bytes(), nil)
 			}
 			prompt := promptRead() // outside the trace's lock, which reading it takes
+			sentPrompt = prompt
 			// the window Codex holds the conversation to, not models.dev's
 			// for the id, which is OpenAI's API's (netube on Discord: 922K
 			// on Routing for a Codex Plus account's 272K)
@@ -1236,7 +1257,11 @@ func (s *Server) codexUpstreamOn(w http.ResponseWriter, r *http.Request, rest st
 			// a turn to ChatGPT goes zstd-compressed again, as Codex sent it
 			// before blackpie read it (ylorn on X); an API key's goes plain
 			sent = provider.CodexCompressed(req, body)
-			if res, err = s.client.Do(req); err != nil {
+			// counted for the request's ledger row, as forwardOnce's are (#4456)
+			sentUp(r.Context(), sent, len(body))
+			res, err = s.client.Do(req)
+			res = gotDown(r.Context(), res)
+			if err != nil {
 				msg := "OpenAI: " + err.Error()
 				if overload && busyAgain < lastRetries && droppedUnanswered(r.Context(), err) {
 					// the connection closed with nothing of a reply (a
@@ -1545,6 +1570,11 @@ func (s *Server) codexUpstreamOn(w http.ResponseWriter, r *http.Request, rest st
 		TierAsked: bodyTier(provider.Responses, body), TierSent: bodyTier(provider.Responses, body), TierServed: uu.Tier, TTFT: call.TTFT, FirstText: call.FirstText, ReasoningHidden: call.ReasoningHidden, Flow: call.Flow, Status: call.Status, Session: sessionOf(r.Header), NativeSession: nativeSessionOf(r.Header), Kind: call.Kind,
 		RequestID: requestID(res.Header), ResponseID: uu.ResponseID, Endpoint: r.URL.Path}
 	failedWith(&rec, call.Status, call.Error, errType)
+	if up := upBytesOf(r.Context()); up != nil {
+		rec.UpBytes, rec.PlainBytes, rec.Socket = up.wire, up.plain, up.socket
+		rec.DownBytes = up.downOf()
+		rec.UpParts = upParts(sentPrompt, up)
+	}
 	appendUsage(r, rec)
 }
 
@@ -1564,7 +1594,8 @@ func codexBusy(status int, msg []byte) bool {
 
 // codexFallsBack says Codex's turn on one of its own models has fallbacks
 // to go on to (codexFallBack): the Codex subscription's, set in blackpie, at
-// least one of them found. A turn compacting natively is the backend's to
+// least one of them found, or a routing group the user built with the
+// model in it (provider.GroupsAfter). A turn compacting natively is the backend's to
 // answer, and goes nowhere else.
 func (s *Server) codexFallsBack(model string, body []byte) bool {
 	if model == "" || strings.Contains(model, "/") || compactionTriggerIn(body) {
@@ -1574,7 +1605,7 @@ func (s *Server) codexFallsBack(model string, body []byte) bool {
 	if !ok || p.Account == nil || p.Account.Agent != "codex" {
 		return false
 	}
-	return len(provider.FallbackModels(p)) > 0
+	return len(provider.FallbackModels(p)) > 0 || len(provider.GroupsAfter(p.ID+"/"+model)) > 0
 }
 
 // codexFallBack serves Codex's turn on its own sign-in, which the backend

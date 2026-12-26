@@ -2200,10 +2200,16 @@ estimate (#2333): `holds` (`tokens`, `cost` at API list prices, `priced`)
 reckoned from blackpie's own calls through the account since the window
 began, over the share used. Where it can't be told honestly, `holdsWhy`
 says why instead: `low` (under 5% used), `clock` (no reset clock), `log`
-(the window began before blackpie's log), `none` (nothing routed in it) or
-`credits` (a call in it may have been paid from credits). A window with
-neither is one no whole is told for: a pool, a family, money, or a card
-with a balance or read on another computer.
+(the window began before blackpie's log), `none` (nothing routed in it),
+`credits` (a call in it may have been paid from credits) or `outside` (the
+account is used outside blackpie too, and too little of the window was
+blackpie's alone to go by). `holds.outside`, there only when the window's
+readings show such use, is how many of the `used` points it took: they are
+left out, so the whole is what blackpie routed over `used` less `outside`.
+`holds.low` is true beside it unless that use was slight: some of it may
+have been during blackpie's own calls, and the whole larger than told. A
+window with neither is one no whole is told for: a pool, a family, money,
+or a card with a balance or read on another computer.
 
 `GET /v1/blackpie/quotas?kept=1` answers the same list from what blackpie last
 read, asking no vendor and never waiting for a read, for something that asks
@@ -2325,7 +2331,9 @@ again, or no argument to see which). The four quota routes then tell it
 the cards of the providers whose every model it may use — a key held to
 some of a provider's models is told nothing of that provider, since the
 models it may not use spend the same quota — and of those only the
-accounts and keys it may use, account names and balances included. A
+accounts and keys it may use, account names and balances included, but
+not what was routed through them in a window (`routed`) nor the whole
+reckoned from it (`holds`, `spend`), which count everyone's calls. A
 card it isn't told is refused a refresh (403 `gateway_key_held`), and a
 refresh that names none reads again only the cards it is told. A key
 told none of the cards is answered `/v1/blackpie/quotas/cards` 403
@@ -2558,6 +2566,17 @@ gateway, the key and `--model` (yours wins when you give one); off blackpie
 it starts agy untouched. A terminal open already takes the command the
 Launch row copies. Stepping out (`blackpie agy default`) takes the block out
 again. `blackpie agy env` prints what `agy run` adds.
+
+**Antigravity** (`blackpie antigravity <model>`), Google's desktop app 2.15
+or later, reads its gateway from `~/.antigravity/settings.json`, and from
+2.30 on from `~/.gemini/config/config.json`; picking a catalog model writes
+it into both and leaves every other key as it is, and stepping out puts
+back what you had. Restart the app to take it up. On a gateway the app
+uses no Google sign-in. agy reads `config.json` too, so it goes onto
+blackpie with the app, connected on its own row or not. Connected to a WSL
+distro, the app on Windows reads the distro's `config.json`, which blackpie
+writes as this row is. Under NAT it also runs a small relay in the distro
+(`socat`, else `perl`), since the app takes plain http only at 127.0.0.1.
 
 agy installed in a WSL distro is listed as Antigravity CLI · WSL
 <distro>, found by `~/.gemini/antigravity-cli` or the `agy` command there.
@@ -3092,6 +3111,8 @@ the gateway runs. Choose one of these:
   Synology.
 - **S3**: a bucket on AWS S3, Cloudflare R2, Backblaze B2, MinIO, Garage, a
   NAS or any other S3-compatible server.
+- **Azure Blob**: a container in an Azure Storage account, reached with the
+  container's SAS URL or the account key.
 - **GitHub**: an existing repository, using a fine-grained token
   with Contents read and write permission. The repository must be private:
   sync refuses a public one, whose history would give anyone every sealed version.
@@ -3116,6 +3137,7 @@ blackpie webdav on https://dav.jianguoyun.com/dav/ user=me@example.com
 blackpie s3 on s3://my-bucket/blackpie endpoint=https://<account>.r2.cloudflarestorage.com access-key-id=…
 blackpie s3 on s3://backups endpoint=http://nas.local:9000 path-style=yes access-key-id=…
 blackpie s3                       # where it syncs to and how the last sync went; blackpie s3 now, off
+blackpie azure on https://<account>.blob.core.windows.net/<container>/blackpie
 blackpie github on github://owner/private-backups/settings branch=main
 blackpie github                   # where it syncs to and how the last sync went; blackpie github now, off
 ```
@@ -3143,6 +3165,25 @@ For S3:
   repeated continuation token, or a listing still truncated after 100 pages,
   reports a sync error and keeps previously downloaded usage days in place.
 
+For Azure Blob:
+
+- Settings → Sync → **Azure Blob** takes the container's SAS URL, pasted
+  whole (Storage account → Containers → the container → Shared access
+  tokens). Give the SAS Read, Add, Create, Write, Delete and List. The
+  account key goes under **Advanced** instead.
+- `blackpie azure on <the container's URL>` asks for the SAS token (the
+  whole SAS URL is taken too) or the account key. Neither is accepted in
+  a command line. The one saved is used only with the storage account it
+  was given for.
+- `endpoint=` is for another Azure cloud, or for the emulator
+  (`http://127.0.0.1:10000/devstoreaccount1`). The container must already
+  exist.
+- Writes are conditional, as on S3. Shared usage is reconciled only after
+  a complete listing: a repeated marker, or a listing still unfinished
+  after 100 pages, reports a sync error.
+- With sync on Azure Blob, the request archive goes to the container, as
+  it does to an S3 bucket.
+
 For GitHub:
 
 - Create the repository before enabling sync. Leaving Branch empty uses its
@@ -3158,7 +3199,7 @@ For GitHub:
   the GitHub token. The token and sync connection settings stay on each computer.
 - The file limit is 64 MiB. Repository history retains encrypted old versions,
   including usage files if sharing is enabled.
-- Switching between WebDAV, S3 and GitHub keeps the other services' settings
+- Switching between WebDAV, S3, Azure Blob and GitHub keeps the other services' settings
   and credentials for switching back; one service syncs at a time.
 
 ## OTLP export

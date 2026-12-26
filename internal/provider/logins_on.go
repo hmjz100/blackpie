@@ -26,8 +26,17 @@ import (
 var savedTokenMu = filelock.Mutex{Path: func() string { return loginsPath() + ".renew.lock" }}
 
 // SetLoginOn puts a saved account in use beside the agent's own, or takes
-// it out. The account the agent is signed in to is always in use.
+// it out. The account the agent is signed in to is always in use. Either
+// way a time it was off until is gone: on is on, off is off until turned
+// on again (SetLoginOffFor).
 func SetLoginOn(agent, user string, on bool) error {
+	if err := setLoginOn(agent, user, on); err != nil {
+		return err
+	}
+	return setOffUntil(agent, user, "")
+}
+
+func setLoginOn(agent, user string, on bool) error {
 	if discoveryOff() {
 		return errAccountDiscoveryOff
 	}
@@ -50,6 +59,12 @@ func SetLoginOn(agent, user string, on bool) error {
 		// Claude Code signed out, the account served in its place is as its own
 		if u := claudeStandIn(ls); u != "" {
 			live, ok = savedLogin{Agent: agent, User: u}, true
+		}
+	} else if !ok && agent == "codex" {
+		// Codex signed out, so is the account kept access token only
+		// served in its place (codexStandIn)
+		if l, found := codexStandIn(ls); found {
+			live, ok = l, true
 		}
 	}
 	if ok && strings.EqualFold(live.User, user) {
@@ -281,6 +296,10 @@ func renewSaved(ctx context.Context, agent, user string, force bool, stale strin
 		if accountID == "" {
 			accountID = claimString(jwtClaims(a.Tokens.IDToken), "https://api.openai.com/auth", "chatgpt_account_id")
 		}
+		if l.AccessOnly {
+			// never refreshed: that would sign out where it came from
+			return accessOnlyToken(user, l.Lapsed, a, accountID, force, stale)
+		}
 		if stale != "" {
 			if a.Tokens.AccessToken != stale {
 				return a.Tokens.AccessToken, accountID, nil
@@ -303,12 +322,22 @@ func renewSaved(ctx context.Context, agent, user string, force bool, stale strin
 	default:
 		return "", "", fmt.Errorf("%s accounts can't be used side by side", agent)
 	}
+	var refreshedPlan string
+	if agent == "codex" {
+		var refreshed codexAuth
+		if json.Unmarshal(auth, &refreshed) == nil {
+			refreshedPlan = codexAuthPlan(refreshed)
+		}
+	}
 	loginsMu.Lock()
 	defer loginsMu.Unlock()
 	ls := readLogins()
 	for i := range ls {
 		if ls[i].Agent == agent && strings.EqualFold(ls[i].User, user) {
 			ls[i].Auth = auth
+			if refreshedPlan != "" {
+				ls[i].Plan = refreshedPlan
+			}
 			ls[i].Renewed = time.Now().UTC().Truncate(time.Second)
 			ls[i].Lapsed = ""
 		}

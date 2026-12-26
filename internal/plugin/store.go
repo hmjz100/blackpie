@@ -55,6 +55,9 @@ type Entry struct {
 	// Options are handed to the plugin as its second argument, as
 	// OpenCode's ["name", {options}] does.
 	Options map[string]any `json:"options,omitempty"`
+	// AutoUpdate is the user's own choice of whether blackpie updates it by
+	// itself: "on", "off", or "" for blackpie's default (AutoUpdates).
+	AutoUpdate string `json:"autoUpdate,omitempty"`
 }
 
 // List is plugins.json.
@@ -100,6 +103,13 @@ func runBun(ctx context.Context, bun string, args ...string) ([]byte, error) {
 // package.json.broken. A file whose start isn't an object is left alone.
 // installMu held.
 func mendPackageJSON() {
+	cutPackageJSON()
+	// and a spec's token out of what bun keeps of it (#8194)
+	leaveUsersOutOfBun()
+}
+
+// cutPackageJSON is mendPackageJSON's cut. installMu held.
+func cutPackageJSON() {
 	pj := filepath.Join(Dir(), "package.json")
 	b, err := os.ReadFile(pj)
 	if err != nil || json.Valid(b) {
@@ -186,6 +196,9 @@ func list() List {
 	var l List
 	// Preserve partially decoded values on type errors, as Load has always done.
 	_ = json.Unmarshal(b, &l)
+	// a spec an older version kept with its token is read without it
+	// (#8194); LeaveUsersOut has the file follow
+	leaveUsersOut(&l)
 	pluginsList.path, pluginsList.raw, pluginsList.list = path, b, l
 	return l
 }
@@ -250,6 +263,7 @@ func writeWhole(p string, b []byte) error {
 }
 
 func save(l List) error {
+	leaveUsersOut(&l) // never written with a token (#8194)
 	b, err := json.MarshalIndent(l, "", "  ")
 	if err != nil {
 		return err
@@ -260,6 +274,8 @@ func save(l List) error {
 	if err := lastgood.Keep(listPath(), lastgood.JSON, 0o600); err != nil {
 		return err
 	}
+	// the list an older version kept with a token is the .bak now
+	defer leaveUsersOutOfBak()
 	defer filememo.Forget() // what follows plugins.json looks again (Written)
 	if err := writeWhole(listPath(), append(b, '\n')); err != nil {
 		return err
@@ -298,8 +314,9 @@ func listStamp() string {
 var hostStale atomic.Bool
 
 // checkList notices plugins.json changed by another blackpie: the host is
-// started again with the plugins as they are, and the providers the other
-// blackpie last saw asked for are the ones known meanwhile.
+// started again with the plugins as they are, and the providers known
+// meanwhile are the ones listed last, here or by the other blackpie
+// (keepListedMeanwhile).
 func checkList() {
 	st := listStamp()
 	listSeen.Lock()
@@ -309,9 +326,7 @@ func checkList() {
 	if !moved {
 		return
 	}
-	provMu.Lock()
-	provCache = nil
-	provMu.Unlock()
+	keepListedMeanwhile()
 	hostStale.Store(true)
 	changed()
 }
@@ -352,7 +367,7 @@ func gitName(spec string) string {
 		return ""
 	}
 	for name, s := range pj.Dependencies {
-		if s == spec {
+		if sameSpec(s, spec) {
 			return name
 		}
 	}
@@ -367,6 +382,7 @@ func Name(spec string) string {
 		return spec
 	}
 	if IsGit(spec) {
+		spec = WithoutUser(spec)
 		if n := gitName(spec); n != "" {
 			return n
 		}
@@ -396,22 +412,35 @@ func Target(spec string) string {
 // same package. A package is installed with its scripts left unrun. A
 // community plugin's short or shown name (workbuddy, WorkBuddy) is its
 // package (resolve); the entry gives the package installed.
+// A git address's user part (a token typed as git+https://ghp_…@host/…)
+// is left out of what is installed and kept, and one with a password is
+// refused (keptSpec, #8194).
 func Add(ctx context.Context, spec string) (Entry, error) {
-	spec, err := resolve(ctx, strings.TrimSpace(spec))
+	typed := spec
+	spec, err := keptSpec(spec)
 	if err != nil {
 		return Entry{}, err
 	}
-	return add(ctx, spec, "")
+	spec, err = resolve(ctx, spec)
+	if err != nil {
+		return Entry{}, err
+	}
+	e, err := add(ctx, spec, "")
+	return e, userLeftOut(typed, err)
 }
 
 // AddExact is Add of a spec that is a package's own (another computer's
-// plugins.json), installed as written, never taken for a name.
-func AddExact(ctx context.Context, spec string) (Entry, error) { return add(ctx, spec, "") }
+// plugins.json), installed as written, never taken for a name. A user
+// part a blackpie before #8194 kept is left out, a password with it.
+func AddExact(ctx context.Context, spec string) (Entry, error) {
+	e, err := add(ctx, WithoutUser(strings.TrimSpace(spec)), "")
+	return e, userLeftOut(spec, err)
+}
 
 // add is Add, an npm package installed at the version given when there is
 // one (installAt), its spec kept as given.
 func add(ctx context.Context, spec, version string) (Entry, error) {
-	spec = strings.TrimSpace(spec)
+	spec = WithoutUser(strings.TrimSpace(spec))
 	if spec == "" {
 		return Entry{}, errors.New("no plugin given")
 	}
@@ -474,8 +503,10 @@ func add(ctx context.Context, spec, version string) (Entry, error) {
 		return x.Spec == spec || n == name
 	}); i >= 0 {
 		e.Options = l.Plugins[i].Options
-		// whether they turned it off, which an add never changes
+		// whether they turned it off, which an add never changes, and
+		// whether it updates by itself
 		e.Off = l.Plugins[i].Off
+		e.AutoUpdate = l.Plugins[i].AutoUpdate
 		// a provider id the user picked it for stays its (another version,
 		// or its package from a git repository in place of npm's)
 		for id, s := range l.Prefer {
@@ -596,6 +627,7 @@ func Update(ctx context.Context) error {
 // beside a third party's is each told apart by its own spec, so taking
 // one away or switching it off never reaches the other.
 func indexOf(l List, name string) int {
+	name = WithoutUser(name)
 	if i := slices.IndexFunc(l.Plugins, func(x Entry) bool { return x.Spec == name }); i >= 0 {
 		return i
 	}
@@ -765,6 +797,13 @@ func install(ctx context.Context, spec string) error {
 	_ = refreshGitCache(ctx, spec)
 	mendDist(ctx, bun)
 	err = bunAdd(ctx, bun, spec)
+	// npm's newest is asked of npm's own registry beside npmmirror
+	// (fetchLatest), which may not have copied it yet: bun, installing
+	// from the mirror with 「国内镜像」, then finds no such version, and the
+	// add is made from npm's own
+	if err != nil && mirrorBehind(err) {
+		err = bunAdd(npmOwn(ctx), bun, spec)
+	}
 	// a @magpie-community package or version npm doesn't have (a new
 	// one waits for an owner to publish it there) comes from the
 	// community repo's dist branch; one Bun's minimumReleaseAge holds
@@ -782,6 +821,18 @@ func install(ctx context.Context, spec string) error {
 		pruneInstallCache()
 	}
 	return err
+}
+
+var ansiEsc = lazyre.New(`\x1b\[[0-9;]*[a-zA-Z]`)
+
+// mirrorBehind is whether err is bun, installing from the 「国内镜像」
+// switch's npmmirror, finding no version of a package that matches what
+// was asked: one npm has published and the mirror hasn't copied yet. Bun
+// 1.4.5 says `No version matching "2.1.4" found for specifier "<name>"
+// (but package exists)` and writes nothing.
+func mirrorBehind(err error) bool {
+	return err != nil && strings.Contains(ansiEsc.ReplaceAllString(err.Error(), ""), "No version matching") &&
+		Registry().From == FromChina
 }
 
 // bunAdd adds spec to plugins/ with bun, its scripts left unrun.
@@ -870,7 +921,7 @@ var newestOf = func(ctx context.Context, name string) string {
 	cancel()
 	if err == nil || errors.Is(err, errNotFound) {
 		npmMu.Lock()
-		npmCached()[name] = npmEntry{info, time.Now()}
+		npmCached()[name] = npmEntry{Info: info, At: time.Now(), WeeklyAt: time.Now()}
 		saveNPM()
 		npmMu.Unlock()
 	}

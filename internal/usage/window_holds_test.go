@@ -9,6 +9,7 @@ import (
 
 	"github.com/hmjz100/blackpie/internal/catalog"
 	"github.com/hmjz100/blackpie/internal/provider"
+	"github.com/hmjz100/blackpie/internal/sessions"
 	"github.com/hmjz100/blackpie/internal/settings"
 )
 
@@ -158,19 +159,19 @@ func TestWindowHoldsNeedsTheWholeWindowLogged(t *testing.T) {
 		}
 	}
 	priceOf := func(Record) *catalog.Price { return nil }
-	if got := windowHolds(qs, now, now.Add(-2*24*time.Hour), priceOf, provider.Renames{}, nil, read); got[0].Windows[0].Holds != nil || got[0].Windows[0].HoldsWhy != provider.HoldsBeforeLog {
+	if got := windowHolds(qs, nil, now, now.Add(-2*24*time.Hour), priceOf, provider.Renames{}, nil, read); got[0].Windows[0].Holds != nil || got[0].Windows[0].HoldsWhy != provider.HoldsBeforeLog {
 		t.Fatalf("the log began 2 days into the week, and the week was reckoned: %+v, why %q", got[0].Windows[0].Holds, got[0].Windows[0].HoldsWhy)
 	}
-	got := windowHolds(qs, now, now.Add(-30*24*time.Hour), priceOf, provider.Renames{}, nil, read)
+	got := windowHolds(qs, nil, now, now.Add(-30*24*time.Hour), priceOf, provider.Renames{}, nil, read)
 	if h := got[0].Windows[0].Holds; h == nil || h.Tokens != 500 || h.Priced {
 		t.Fatalf("logged since before the week: %+v, want 500 tokens, unpriced", h)
 	}
-	if got := windowHolds(qs, now, now.Add(-30*24*time.Hour), priceOf, provider.Renames{}, nil, func(func(Record)) {}); got[0].Windows[0].Holds != nil || got[0].Windows[0].HoldsWhy != provider.HoldsNoneRouted {
+	if got := windowHolds(qs, nil, now, now.Add(-30*24*time.Hour), priceOf, provider.Renames{}, nil, func(func(Record)) {}); got[0].Windows[0].Holds != nil || got[0].Windows[0].HoldsWhy != provider.HoldsNoneRouted {
 		t.Fatalf("nothing routed, and the week was reckoned: %+v, why %q", got[0].Windows[0].Holds, got[0].Windows[0].HoldsWhy)
 	}
 	// a provider since renamed: its calls under the old id are the account's
 	recs[0].Provider = "claude-old"
-	if got := windowHolds(qs, now, now.Add(-30*24*time.Hour), priceOf, provider.RenamesOf(map[string]string{"claude-old": "claude"}), nil, read); got[0].Windows[0].Holds == nil {
+	if got := windowHolds(qs, nil, now, now.Add(-30*24*time.Hour), priceOf, provider.RenamesOf(map[string]string{"claude-old": "claude"}), nil, read); got[0].Windows[0].Holds == nil {
 		t.Fatal("a call under the provider's old id wasn't counted")
 	}
 }
@@ -207,7 +208,7 @@ func TestWindowHoldsReckonsAPlanKeysWindowByItsName(t *testing.T) {
 			fn(r)
 		}
 	}
-	got := windowHolds(qs, now, now.Add(-30*24*time.Hour), func(Record) *catalog.Price { return nil }, provider.Renames{}, nil, read)
+	got := windowHolds(qs, nil, now, now.Add(-30*24*time.Hour), func(Record) *catalog.Price { return nil }, provider.Renames{}, nil, read)
 	newHolds, oldFive, oldWeek := got[0].Windows[0], got[1].Windows[0], got[1].Windows[1]
 	if h := newHolds.Holds; h == nil || h.Routed.Tokens != 2500 || h.Tokens != 2874 {
 		t.Fatalf("new's 5 hours: %+v (why %q), want 2500 routed, whole 2874", newHolds.Holds, newHolds.HoldsWhy)
@@ -273,7 +274,7 @@ func TestWindowHoldsLeavesOutCallsPaidOtherwise(t *testing.T) {
 	}
 	var whys [2]string
 	holds := func(qs []provider.SubscriptionQuota, h []provider.QuotaHistory, recs ...Record) (five, week *provider.WindowHolds) {
-		got := windowHolds(qs, now, first, priceOf, provider.Renames{}, dryRuns(qs, h, now), reads(recs...))
+		got := windowHolds(qs, nil, now, first, priceOf, provider.Renames{}, dryRuns(qs, h, now), reads(recs...))
 		whys = [2]string{got[0].Windows[0].HoldsWhy, got[0].Windows[1].HoldsWhy}
 		return got[0].Windows[0].Holds, got[0].Windows[1].Holds
 	}
@@ -310,6 +311,65 @@ func TestWindowHoldsLeavesOutCallsPaidOtherwise(t *testing.T) {
 	}
 }
 
+// tmr11235 on X: Antigravity's Claude & GPT pool read none left for a
+// day, and every Gemini row said "not enough data", since a Gemini call
+// answered meanwhile looked paid from credits the account doesn't have.
+// A call drew on the window that ran dry only when that window counts it.
+func TestWindowHoldsDryPoolLeavesTheOtherPoolsReckoned(t *testing.T) {
+	now := time.Date(2026, 11, 28, 12, 0, 0, 0, time.UTC)
+	at := func(d time.Duration) *time.Time { x := now.Add(d); return &x }
+	day, five, week := 24*time.Hour, 5*time.Hour, 7*24*time.Hour
+	qs := []provider.SubscriptionQuota{{Provider: "agy-cli", User: "u@x.com", ReadAt: &now, Windows: []provider.QuotaWindow{
+		{Name: "Gemini 3 Pro", Model: "gemini-3-pro", Family: "Gemini", Pool: "Gemini", Used: 86, ResetsAt: at(5 * day)},
+		{Name: "Claude Sonnet 4.6", Model: "claude-sonnet-4-6", Family: "Claude", Pool: "Claude & GPT", Used: 100, ResetsAt: at(5 * day)},
+		{Name: "5 hours", Pool: "Gemini", Span: five, Aside: true, Used: 8, ResetsAt: at(4 * time.Hour)},
+		{Name: "7 days", Pool: "Gemini", Span: week, Aside: true, Used: 86, ResetsAt: at(5 * day)},
+		{Name: "7 days", Pool: "Claude & GPT", Span: week, Aside: true, Used: 100, ResetsAt: at(5 * day)},
+	}}}
+	pt := func(ago time.Duration, left float64, reset time.Duration) provider.QuotaPoint {
+		return provider.QuotaPoint{At: now.Add(-ago), Left: left, ResetsAt: at(reset)}
+	}
+	hist := []provider.QuotaHistory{{Provider: "agy-cli", User: "u@x.com", Lines: []provider.QuotaLine{
+		{Name: "Gemini · 5 hours", Points: []provider.QuotaPoint{pt(time.Hour, 100, 4*time.Hour), pt(time.Minute, 92, 4*time.Hour)}},
+		{Name: "Gemini · 7 days", Points: []provider.QuotaPoint{pt(2*day, 100, 5*day), pt(day, 40, 5*day), pt(time.Minute, 14, 5*day)}},
+		{Name: "Claude & GPT · 7 days", Points: []provider.QuotaPoint{pt(2*day, 100, 5*day), pt(30*time.Hour, 5, 5*day), pt(day, 0, 5*day), pt(time.Minute, 0, 5*day)}},
+	}}}
+	call := func(ago time.Duration, model string, status int) Record {
+		return Record{Time: now.Add(-ago), Provider: "agy-cli", ProviderAccount: "u@x.com", Model: model, Input: 1000, Status: status}
+	}
+	calls := []Record{
+		call(40*time.Hour, "claude-sonnet-4-6", 200),
+		call(20*time.Hour, "gemini-3-pro", 200), // in Claude & GPT's dry day
+		call(30*time.Minute, "gemini-3-pro", 200),
+		{Time: now.Add(-10 * time.Hour), Provider: "agy-cli", ProviderAccount: "u@x.com", Model: "claude-sonnet-4-6", Status: 429}, // turned away: no credits
+	}
+	holds := func(recs []Record) []provider.QuotaWindow {
+		return windowHolds(qs, nil, now, now.Add(-30*day), func(Record) *catalog.Price { return nil }, provider.Renames{}, dryRuns(qs, hist, now), func(fn func(Record)) {
+			for _, r := range recs {
+				fn(r)
+			}
+		})[0].Windows
+	}
+	ws := holds(calls)
+	for _, x := range []struct {
+		w      int
+		routed int64
+	}{{2, 1000}, {3, 2000}, {4, 1000}} {
+		if h := ws[x.w].Holds; h == nil || h.Routed.Tokens != x.routed {
+			t.Errorf("%s: %+v (why %q), want %d routed", ws[x.w].LineName(), h, ws[x.w].HoldsWhy, x.routed)
+		}
+	}
+	// a Claude call answered after its pool read none is still left out,
+	// in that pool only
+	ws = holds(append(calls, call(10*time.Hour, "claude-sonnet-4-6", 200)))
+	if w := ws[4]; w.Holds != nil || w.HoldsWhy != provider.HoldsCredits {
+		t.Errorf("Claude & GPT · 7 days answered while dry: %+v, why %q, want %q", w.Holds, w.HoldsWhy, provider.HoldsCredits)
+	}
+	if ws[2].Holds == nil || ws[3].Holds == nil {
+		t.Errorf("Gemini's windows left out over a Claude call: %q, %q", ws[2].HoldsWhy, ws[3].HoldsWhy)
+	}
+}
+
 // A successful call after the vendor's reset is in the new allowance,
 // even when the first reading of the refill arrives a few seconds later.
 func TestWindowHoldsResetBeforeRefillReading(t *testing.T) {
@@ -338,7 +398,7 @@ func TestWindowHoldsResetBeforeRefillReading(t *testing.T) {
 			} {
 				t.Run(tc.name, func(t *testing.T) {
 					call := Record{Time: tc.at, Provider: providerID, ProviderAccount: "sample@example.com", Model: "m", Input: 1000, Status: 200}
-					got := windowHolds(qs, now, now.Add(-30*24*time.Hour), func(Record) *catalog.Price { return nil }, provider.Renames{}, dryRuns(qs, hist, now), func(fn func(Record)) { fn(call) })
+					got := windowHolds(qs, nil, now, now.Add(-30*24*time.Hour), func(Record) *catalog.Price { return nil }, provider.Renames{}, dryRuns(qs, hist, now), func(fn func(Record)) { fn(call) })
 					h := got[0].Windows[1].Holds
 					if (h != nil) != tc.want {
 						t.Fatalf("week holds = %+v, want present %v", h, tc.want)
@@ -379,7 +439,7 @@ func TestWindowHoldsDryAgainAfterReset(t *testing.T) {
 		{Time: now.Add(-3 * 24 * time.Hour), Input: 1000, Status: 200},
 		{Time: r1.Add(time.Hour), Input: 1000, Status: 200}, // after the reset, before the next dry reading
 	}
-	got := windowHolds(qs, now, now.Add(-30*24*time.Hour), func(Record) *catalog.Price { return nil }, provider.Renames{}, dryRuns(qs, hist, now), func(fn func(Record)) {
+	got := windowHolds(qs, nil, now, now.Add(-30*24*time.Hour), func(Record) *catalog.Price { return nil }, provider.Renames{}, dryRuns(qs, hist, now), func(fn func(Record)) {
 		for _, c := range calls {
 			c.Provider, c.ProviderAccount, c.Model = "codex", "u", "m"
 			fn(c)
@@ -540,5 +600,247 @@ func TestHoldsPriceTheModelTheReplyNamed(t *testing.T) {
 	}}}, now)
 	if h := qs[0].Windows[0].Holds; h == nil || !h.Priced || h.Cost <= 0 {
 		t.Fatalf("5 hours: %+v, a priced reply left the dollar whole out", h)
+	}
+}
+
+// Even when a window cannot be scaled up (under HoldsFloor or begun before
+// the log), Routed still tells what blackpie actually routed in it. And when
+// the window started before the log but history has two clean readings at
+// least HoldsFloor apart, delta estimation reckons the whole with Delta=true.
+func TestWindowRoutedAndDeltaHolds(t *testing.T) {
+	holdsHome(t)
+	now := holdClock(t, time.Date(2026, 10, 8, 12, 0, 0, 0, time.UTC))
+	reset5h := now.Add(2 * time.Hour)
+	reset7d := now.Add(4 * 24 * time.Hour)
+
+	// Log starts 1h ago: AFTER both the 5h window (-3h) and 7d window (-3d).
+	first := now.Add(-1 * time.Hour)
+	recs := []Record{
+		{Time: first, Agent: "claude-code", Provider: "claude", ProviderAccount: "dee@example.com", Model: "claude-sonnet-4-6", Input: 2000, Output: 1000, CacheRead: 10000, Status: 200},
+		{Time: now.Add(-30 * time.Minute), Agent: "claude-code", Provider: "claude", ProviderAccount: "dee@example.com", Model: "claude-sonnet-4-6", Input: 4000, Output: 2000, CacheRead: 20000, Status: 200},
+		{Time: now.Add(-20 * time.Minute), Agent: "codex", Provider: "codex", ProviderAccount: "sam@example.com", Model: "gpt-5.5", Input: 1000, Output: 500, Status: 200},
+	}
+	read := func(fn func(Record)) {
+		for _, r := range recs {
+			fn(r)
+		}
+	}
+	visit := func(from time.Time, fn func(Record)) {
+		for _, r := range recs {
+			if !r.Time.Before(from) {
+				fn(r)
+			}
+		}
+	}
+	qs := []provider.SubscriptionQuota{
+		{Provider: "claude", User: "dee@example.com", Windows: []provider.QuotaWindow{
+			{Name: "5 hours", Used: 60, ResetsAt: &reset5h, Span: 5 * time.Hour},
+			{Name: "7 days", Used: 12, ResetsAt: &reset7d, Span: 7 * 24 * time.Hour},
+		}},
+		{Provider: "codex", User: "sam@example.com", Windows: []provider.QuotaWindow{
+			{Name: "5 hours", Used: 3, ResetsAt: &reset5h, Span: 5 * time.Hour}, // under HoldsFloor
+		}},
+	}
+	priceOf := apiPricer()
+	out := windowHolds(qs, nil, now, first, priceOf, provider.Renames{}, nil, read)
+
+	// Under HoldsFloor (3%), Holds is nil + HoldsWhy is HoldsLow, but Routed still reports actual calls.
+	samW := out[1].Windows[0]
+	if samW.Holds != nil || samW.HoldsWhy != provider.HoldsLow {
+		t.Fatalf("codex 3%%: holds=%+v why=%q, want nil / low", samW.Holds, samW.HoldsWhy)
+	}
+	if samW.Routed == nil || samW.Routed.Calls != 1 || samW.Routed.Tokens != 1500 || !samW.Routed.Priced || samW.Routed.Cost <= 0 {
+		t.Fatalf("codex 3%% routed: %+v, want 1 call / 1500 tokens / priced", samW.Routed)
+	}
+
+	// Before delta fallback, Claude windows are HoldsBeforeLog, yet Routed has both calls.
+	if out[0].Windows[0].HoldsWhy != provider.HoldsBeforeLog || out[0].Windows[0].Routed == nil || out[0].Windows[0].Routed.Calls != 2 {
+		t.Fatalf("claude 5h before delta: why=%q routed=%+v", out[0].Windows[0].HoldsWhy, out[0].Windows[0].Routed)
+	}
+
+	// Provide history with a clean 20% delta (40% -> 60%) on 5h starting at first (-1h),
+	// and only a 2% delta (10% -> 12%) on 7d (too small to scale).
+	hist := []provider.QuotaHistory{{
+		Provider: "claude", User: "dee@example.com",
+		Lines: []provider.QuotaLine{
+			{Name: "5 hours", Points: []provider.QuotaPoint{
+				{At: first, Left: 60, ResetsAt: &reset5h}, // 40% used
+				{At: now, Left: 40, ResetsAt: &reset5h},   // 60% used -> +20% delta; 1 call in (first, now] = 6000 tokens
+			}},
+			{Name: "7 days", Points: []provider.QuotaPoint{
+				{At: first, Left: 90, ResetsAt: &reset7d}, // 10% used
+				{At: now, Left: 88, ResetsAt: &reset7d},   // 12% used -> +2% < HoldsFloor
+			}},
+		},
+	}}
+	out = fillDeltaHolds(out, qs, hist, now, first, priceOf, provider.Renames{}, nil, visit)
+
+	// 5h should now have Delta Holds reckoned from the 6000-token call over +20% (=> 30,000 whole).
+	w5 := out[0].Windows[0]
+	if w5.Holds == nil || !w5.Holds.Delta || w5.HoldsWhy != "" {
+		t.Fatalf("claude 5h after delta: holds=%+v why=%q, want Delta=true and empty why", w5.Holds, w5.HoldsWhy)
+	}
+	if w5.Holds.Tokens != 30000 || !w5.Holds.Priced || w5.Holds.Cost <= 0 {
+		t.Fatalf("claude 5h delta whole: %+v, want 30000 tokens priced", w5.Holds)
+	}
+	// Full routed actuals on the window are still preserved (2 calls, 9000 tokens).
+	if w5.Routed == nil || w5.Routed.Calls != 2 || w5.Routed.Tokens != 9000 {
+		t.Fatalf("claude 5h routed actuals: %+v, want 2 calls / 9000 tokens", w5.Routed)
+	}
+	// 7d delta was only 2% (< 5%), so it stays HoldsBeforeLog with Routed actuals intact.
+	w7 := out[0].Windows[1]
+	if w7.Holds != nil || w7.HoldsWhy != provider.HoldsBeforeLog || w7.Routed == nil || w7.Routed.Calls != 2 {
+		t.Fatalf("claude 7d after delta: holds=%+v why=%q routed=%+v", w7.Holds, w7.HoldsWhy, w7.Routed)
+	}
+}
+
+func TestTotalsCacheSavedAndTTFTPercentiles(t *testing.T) {
+	p := catalog.Price{Input: 3, Output: 15, CacheRead: 0.3, CacheWrite: 3.75}
+	var m OverviewMetrics
+	for _, tc := range []struct {
+		ttft      int64
+		cacheRead int
+	}{
+		{400, 100000},
+		{900, 200000},
+		{1100, 0},
+		{1200, 100000},
+		{5000, 0},
+	} {
+		m.addOverview(Record{Input: 1000, Output: 500, CacheRead: tc.cacheRead, TTFT: tc.ttft, Millis: tc.ttft + 2000, Status: 200}, &p)
+	}
+	m.finalizePercentiles()
+	// CacheSaved: 400k * (3 - 0.3) / 1e6 = $1.08
+	if !near(m.CacheSaved, 1.08) {
+		t.Fatalf("CacheSaved=%v, want 1.08", m.CacheSaved)
+	}
+	if m.TTFTP50 <= 0 || m.TTFTP95 < m.TTFTP50 || m.TTFTP95 < 4000 {
+		t.Fatalf("TTFT percentiles: p50=%d p95=%d", m.TTFTP50, m.TTFTP95)
+	}
+}
+
+func TestWindowHoldsIncludesDirectSessions(t *testing.T) {
+	holdsHome(t)
+	now := holdClock(t, time.Date(2026, 10, 14, 12, 0, 0, 0, time.UTC))
+	// Gateway log starts earlier (e.g. from another provider), zero gateway Claude calls.
+	Append(Record{Time: now.Add(-10 * 24 * time.Hour), Agent: "codex", Provider: "codex", ProviderAccount: "sam@example.com", Model: "gpt-5.5", Input: 100, Output: 50, Status: 200})
+
+	prevLogCalls := LogCalls
+	LogCalls = func(since time.Time) []sessions.Call {
+		return []sessions.Call{
+			{
+				Time:   now.Add(-time.Hour),
+				Agent:  "claude",
+				Model:  "claude-sonnet-4-6",
+				Tokens: sessions.Tokens{Input: 8000, Output: 2000, CacheRead: 100000},
+			},
+			{
+				Time:   now.Add(-30 * time.Minute),
+				Agent:  "claude",
+				Model:  "gpt-5.5", // non-Claude model through third-party relay: must not attribute to Anthropic sub
+				Tokens: sessions.Tokens{Input: 5000, Output: 1000},
+			},
+		}
+	}
+	t.Cleanup(func() { LogCalls = prevLogCalls })
+
+	reset5h := now.Add(3 * time.Hour)
+	single := []provider.SubscriptionQuota{{
+		Provider: "claude", User: "dee@example.com", ReadAt: &now,
+		Windows: []provider.QuotaWindow{{Name: "5 hours", Used: 25, ResetsAt: &reset5h, Span: 5 * time.Hour}},
+	}}
+	got := WithWindowHolds(single, now)
+	w := got[0].Windows[0]
+	if w.Routed == nil || w.Routed.Calls != 1 || w.Routed.DirectCalls != 1 || w.Routed.Tokens != 10000 || !w.Routed.Priced || w.Routed.Cost <= 0 {
+		t.Fatalf("single claude direct routed=%+v, want 1 direct call / 10000 tokens / priced", w.Routed)
+	}
+	if w.Holds == nil || w.Holds.Tokens != 40000 || !w.Holds.Priced || w.Holds.Cost <= 0 || w.Holds.Routed.DirectCalls != 1 {
+		t.Fatalf("single claude direct holds=%+v (why=%q), want 40000 tokens priced", w.Holds, w.HoldsWhy)
+	}
+
+	// With two Claude accounts both having usage (>0%) and no email in session metadata, do NOT guess across accounts.
+	multi := []provider.SubscriptionQuota{
+		{Provider: "claude", User: "a@example.com", ReadAt: &now, Windows: []provider.QuotaWindow{{Name: "5 hours", Used: 25, ResetsAt: &reset5h, Span: 5 * time.Hour}}},
+		{Provider: "claude", User: "b@example.com", ReadAt: &now, Windows: []provider.QuotaWindow{{Name: "5 hours", Used: 25, ResetsAt: &reset5h, Span: 5 * time.Hour}}},
+	}
+	gotMulti := WithWindowHolds(multi, now)
+	for i, q := range gotMulti {
+		if q.Windows[0].Routed != nil || q.Windows[0].Holds != nil {
+			t.Fatalf("multi account[%d] should not guess unattributed direct call: routed=%+v holds=%+v", i, q.Windows[0].Routed, q.Windows[0].Holds)
+		}
+	}
+
+	// With 4 Antigravity accounts where only 1 has Used > 0 on Gemini pools,
+	// direct agy calls for gemini-4-neon-high attribute unambiguously to that account.
+	LogCalls = func(since time.Time) []sessions.Call {
+		return []sessions.Call{{
+			Time:   now.Add(-time.Hour),
+			Agent:  "agy",
+			Model:  "gemini-4-neon-high",
+			Tokens: sessions.Tokens{Input: 40000, Output: 10000, CacheRead: 200000},
+		}}
+	}
+	reset7d := now.Add(5 * 24 * time.Hour)
+	agyCards := []provider.SubscriptionQuota{
+		{Provider: "antigravity", User: "active@gmail.com", ReadAt: &now, Windows: []provider.QuotaWindow{
+			{Name: "Gemini 3.8 Flash", Model: "gemini-3.8-flash", Family: "Gemini", Pool: "Gemini", Used: 50, ResetsAt: &reset5h},
+			{Name: "Claude Sonnet 4.6", Model: "claude-sonnet-4-6", Family: "Claude", Pool: "Claude & GPT", Used: 0, ResetsAt: &reset5h},
+			{Name: "5 hours", Pool: "Gemini", Used: 50, ResetsAt: &reset5h, Span: 5 * time.Hour},
+			{Name: "7 days", Pool: "Gemini", Used: 25, ResetsAt: &reset7d, Span: 7 * 24 * time.Hour},
+			{Name: "5 hours", Pool: "Claude & GPT", Used: 0, ResetsAt: &reset5h, Span: 5 * time.Hour},
+		}},
+		{Provider: "antigravity", User: "idle1@gmail.com", ReadAt: &now, Windows: []provider.QuotaWindow{
+			{Name: "Gemini 3.8 Flash", Model: "gemini-3.8-flash", Family: "Gemini", Pool: "Gemini", Used: 0, ResetsAt: &reset5h},
+			{Name: "5 hours", Pool: "Gemini", Used: 0, ResetsAt: &reset5h, Span: 5 * time.Hour},
+			{Name: "7 days", Pool: "Gemini", Used: 0, ResetsAt: &reset7d, Span: 7 * 24 * time.Hour},
+		}},
+		{Provider: "antigravity", User: "idle2@gmail.com", ReadAt: &now, Windows: []provider.QuotaWindow{
+			{Name: "Gemini 3.8 Flash", Model: "gemini-3.8-flash", Family: "Gemini", Pool: "Gemini", Used: 0, ResetsAt: &reset5h},
+			{Name: "5 hours", Pool: "Gemini", Used: 0, ResetsAt: &reset5h, Span: 5 * time.Hour},
+		}},
+	}
+	gotAgy := WithWindowHolds(agyCards, now)
+	if w := gotAgy[0].Windows[2]; w.Routed == nil || w.Routed.DirectCalls != 1 || w.Holds == nil || w.Holds.Tokens != 100000 {
+		t.Fatalf("antigravity active 5h: routed=%+v holds=%+v (why=%q)", w.Routed, w.Holds, w.HoldsWhy)
+	}
+	if w := gotAgy[0].Windows[3]; w.Routed == nil || w.Routed.DirectCalls != 1 || w.Holds == nil || w.Holds.Tokens != 200000 {
+		t.Fatalf("antigravity active 7d: routed=%+v holds=%+v (why=%q)", w.Routed, w.Holds, w.HoldsWhy)
+	}
+	if gotAgy[0].Windows[4].Routed != nil || gotAgy[1].Windows[1].Routed != nil {
+		t.Fatalf("idle/other-pool windows should not receive gemini direct call")
+	}
+}
+
+func TestSummarizeWithDirectInMergesGatewayAndDirect(t *testing.T) {
+	holdsHome(t)
+	now := holdClock(t, time.Date(2026, 10, 14, 12, 0, 0, 0, time.UTC))
+	Append(Record{
+		Time: now.Add(-2 * time.Hour), Agent: "codex", Provider: "codex", ProviderAccount: "sam@example.com",
+		Model: "gpt-5.5", Input: 2000, Output: 500, CacheRead: 10000, Status: 200, TTFT: 600, Millis: 2600,
+	})
+	prevLogCalls := LogCalls
+	LogCalls = func(since time.Time) []sessions.Call {
+		return []sessions.Call{{
+			Time:   now.Add(-time.Hour),
+			Agent:  "claude",
+			Model:  "claude-sonnet-4-6",
+			Tokens: sessions.Tokens{Input: 4000, Output: 1000, CacheRead: 100000},
+		}}
+	}
+	t.Cleanup(func() { LogCalls = prevLogCalls })
+
+	all := SummarizeWithDirectIn(Today, 50, time.UTC)
+	if all.Calls != 2 || all.Input != 6000 || all.Output != 1500 || all.CacheRead != 110000 {
+		t.Fatalf("merged totals: calls=%d in=%d out=%d cache=%d", all.Calls, all.Input, all.Output, all.CacheRead)
+	}
+	if all.CacheSaved <= 0.25 {
+		t.Fatalf("merged CacheSaved=%v, want > 0.25 (includes direct Claude cache savings)", all.CacheSaved)
+	}
+	if len(all.Series) == 0 {
+		t.Fatal("merged summary missing timeline Series")
+	}
+	dirOnly := DirectIn(Today, time.UTC)
+	if dirOnly.Calls != 1 || dirOnly.Input != 4000 || len(dirOnly.Series) == 0 || dirOnly.CacheSaved <= 0.25 {
+		t.Fatalf("DirectIn: calls=%d in=%d series=%d saved=%v", dirOnly.Calls, dirOnly.Input, len(dirOnly.Series), dirOnly.CacheSaved)
 	}
 }
