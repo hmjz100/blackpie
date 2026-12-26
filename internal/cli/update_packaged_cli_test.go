@@ -48,7 +48,7 @@ func packagedUpdate(t *testing.T, pkg string) error {
 
 func TestUpdatePackagedSaysTheManager(t *testing.T) {
 	err := packagedUpdate(t, "blackpie-bin")
-	if err == nil || !strings.Contains(err.Error(), "pacman") || !strings.Contains(err.Error(), "yay -S blackpie-bin") {
+	if err == nil || !strings.Contains(err.Error(), "pacman") || !strings.Contains(err.Error(), "sudo pacman -Syu") || strings.Contains(err.Error(), "yay") {
 		t.Fatalf("%v", err)
 	}
 }

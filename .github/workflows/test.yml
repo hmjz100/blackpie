@@ -72,7 +72,8 @@ jobs:
           - os: macos-15-intel
             check: ${{ inputs.full_macos && 'full' || 'smoke' }}
     runs-on: ${{ matrix.os }}
-    timeout-minutes: ${{ matrix.check == 'smoke' && 30 || 360 }}
+    # Intel Mac vet and native smoke need room before the app smoke starts.
+    timeout-minutes: ${{ matrix.check == 'smoke' && 60 || 360 }}
 
     steps:
       - uses: actions/checkout@v4

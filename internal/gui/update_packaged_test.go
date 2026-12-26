@@ -11,13 +11,9 @@ import (
 	"github.com/hmjz100/blackpie/internal/update"
 )
 
-// The AUR's blackpie-bin installs /usr/bin/blackpie, and with pkexec there
-// blackpie put its own download over the package's file on a restart, so
-// pacman's database named one version and the disk had another, and the
-// next yay upgrade wrote over it again (shuhai on Discord). A binary a
-// package manager installed now says a version is out and the command
-// that updates it, and never downloads or replaces anything, even where
-// it may write or ask for the password.
+// A package-managed binary says a version is out and how to update it,
+// and never downloads or replaces anything, even where it may write or
+// ask for the password.
 func TestUpdatePackagedLeavesItToTheManager(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/asset" {
@@ -49,7 +45,7 @@ func TestUpdatePackagedLeavesItToTheManager(t *testing.T) {
 	}
 	u.check()
 	j := u.json()
-	if j.State != "available" || j.Stuck != "package" || j.Packaged == nil || j.Packaged.Manager != "pacman" || j.Packaged.Package != "blackpie-bin" || j.Packaged.Command != "yay -S blackpie-bin" || j.Latest != "0.1.11" {
+	if j.State != "available" || j.Stuck != "package" || j.Packaged == nil || j.Packaged.Manager != "pacman" || j.Packaged.Package != "blackpie-bin" || j.Packaged.Command != "sudo pacman -Syu" || j.Latest != "0.1.11" {
 		t.Fatalf("%+v %+v", j, j.Packaged)
 	}
 	if u.install(true) {

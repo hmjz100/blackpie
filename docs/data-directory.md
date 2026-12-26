@@ -13,6 +13,8 @@ Settings → General → **Data directory** offers exactly two locations: **Orig
 
 On macOS, “beside the app” means beside the application bundle. An AppImage uses the actual AppImage location. Executable links are resolved. Non-Windows system WebView storage remains in its system location and is not migrated. The marketplace and update caches can be regenerated; older portable versions may have kept these in `data/cache`, and those old cache entries remain ordinary cache entries rather than being reclassified.
 
+On startup, an installed build also looks for configuration, cache and log data in legacy `dial` folders and copies it to the corresponding `blackpie` location when that destination has no user data. It does not merge into populated destinations or remove the old folders.
+
 External agents' homes/configuration, system keychain entries, custom archive locations, autostart registrations and other applications' data are not relocated. Paths inside application-owned configuration are copied as data; after restart, startup/Library sync automatically relinks blackpie-managed agent and project skill symlinks that still point into the previous `library/skills` location to the new one.
 
 ## Move and restart
@@ -55,6 +57,6 @@ Versions before 0.1.18 don't know the file. The newer version must stop them, an
 
 ## Implementation and validation
 
-`internal/appdir` resolves the fixed roots. `internal/datamove` owns path validation, leases, manifests, publication, mode switching and resumable cleanup. `internal/gui/datadir.go` coordinates confirmation, admission/draining, process shutdown and helper handoff. `internal/cli/data_directory.go` provides the internal `data-directory migrate` entry used by the helper; this is not a general-purpose directory relocation command.
+`internal/appdir` resolves the fixed roots. `internal/settings/migrate.go` carries legacy startup data into those roots. `internal/datamove` owns path validation, leases, manifests, publication, mode switching and resumable cleanup. `internal/gui/datadir.go` coordinates confirmation, admission/draining, process shutdown and helper handoff. `internal/cli/data_directory.go` provides the internal `data-directory migrate` entry used by the helper; this is not a general-purpose directory relocation command.
 
 Synthetic tests cover both directions, nonempty destinations, verification failures preserving the source, rollback before commit, cleanup failure and interruption after commit, cleanup retries, linked/overlapping roots and conditional cache mappings. Browser fixtures cover the two choices, confirmation/cancellation, disabled destinations, pending cleanup, failed and completed results, five languages and wide/narrow layouts. Tests use isolated homes and synthetic files; they do not migrate the user's actual data. Native Windows WebView2 end-to-end migration still requires an isolated desktop smoke test; browser-fixture and helper tests do not claim that native coverage.

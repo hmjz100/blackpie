@@ -189,10 +189,10 @@ func TestMigrateFromBlackpieAndWindowsWebView(t *testing.T) {
 	// Both dial and blackpie exist: blackpie takes priority over dial.
 	writeFile(filepath.Join(cfg, "dial", "settings.json"), `{"theme":"dial"}`)
 	writeFile(filepath.Join(cfg, "blackpie", "settings.json"), `{"theme":"blackpie"}`)
-	writeFile(filepath.Join(cache, "blackpie", "catalog.json"), `{"ok":true}`)
-	writeFile(filepath.Join(cache, "blackpie", "bun", "install-cache", "skip"), "x")
+	writeFile(filepath.Join(cache, "dial", "catalog.json"), `{"ok":true}`)
+	writeFile(filepath.Join(cache, "dial", "bun", "install-cache", "skip"), "x")
 	writeFile(filepath.Join(local, "blackpie", "market.json"), `{"v":1}`)
-	writeFile(filepath.Join(local, "blackpie", "logs", "app.log"), "old-log")
+	writeFile(filepath.Join(local, "dial", "logs", "app.log"), "old-log")
 	writeFile(filepath.Join(roaming, "blackpie-windows-amd64.exe", "EBWebView", "Default", "Local Storage", "state"), "kept")
 	writeFile(filepath.Join(roaming, "blackpie-windows-amd64.exe", "EBWebView", "Default", "Cache", "blob"), "drop")
 	writeFile(filepath.Join(roaming, "blackpie-windows-amd64.exe", "EBWebView", "lockfile"), "drop")
@@ -261,13 +261,13 @@ func TestMigrateAfterDatamoveRuntimeCreated(t *testing.T) {
 			}
 
 			// Seed legacy blackpie data.
-			writeFile(filepath.Join(home, ".config", "blackpie", "providers.json"), `{"providers":[{"id":"p1"}]}`)
-			writeFile(filepath.Join(home, ".config", "blackpie", "settings.json"), `{"theme":"dark"}`)
-			writeFile(filepath.Join(home, ".cache", "blackpie", "catalog.json"), `{"ok":true}`)
-			writeFile(filepath.Join(home, "Library", "Caches", "blackpie", "market.json"), `{"mac":1}`)
-			writeFile(filepath.Join(home, "Library", "Logs", "blackpie", "serve.log"), "mac-log")
-			writeFile(filepath.Join(home, ".local", "state", "blackpie", "app.log"), "linux-log")
-			writeFile(filepath.Join(local, "blackpie", "market.json"), `{"win":1}`)
+			writeFile(filepath.Join(home, ".config", "dial", "providers.json"), `{"providers":[{"id":"p1"}]}`)
+			writeFile(filepath.Join(home, ".config", "dial", "settings.json"), `{"theme":"dark"}`)
+			writeFile(filepath.Join(home, ".cache", "dial", "catalog.json"), `{"ok":true}`)
+			writeFile(filepath.Join(home, "Library", "Caches", "dial", "market.json"), `{"mac":1}`)
+			writeFile(filepath.Join(home, "Library", "Logs", "dial", "serve.log"), "mac-log")
+			writeFile(filepath.Join(home, ".local", "state", "dial", "app.log"), "linux-log")
+			writeFile(filepath.Join(local, "dial", "market.json"), `{"win":1}`)
 
 			// Pre-create .blackpie-runtime/ inside destination folders, exactly as
 			// datamove.Start / datamove.Enter does before startUp runs.
@@ -276,7 +276,7 @@ func TestMigrateAfterDatamoveRuntimeCreated(t *testing.T) {
 			writeFile(filepath.Join(home, "Library", "Caches", "blackpie", ".blackpie-runtime", "run-live"), "lease")
 			writeFile(filepath.Join(local, "blackpie", "cache", ".blackpie-runtime", "run-live"), "lease")
 			// Legacy source also has an old runtime folder that must not overwrite the live one.
-			writeFile(filepath.Join(home, ".config", "blackpie", ".blackpie-runtime", "run-live"), "stale")
+			writeFile(filepath.Join(home, ".config", "dial", ".blackpie-runtime", "run-live"), "stale")
 
 			if !migrateOn(goos, filepath.Join(root, "blackpie")) {
 				t.Fatalf("%s: expected config migration to run when dst only had .blackpie-runtime", goos)
@@ -344,7 +344,7 @@ func TestMigrateRecoversBootstrapOnlyEmptyLaunch(t *testing.T) {
 	writeFile(filepath.Join(dst, "library.json"), `{"instructions":{"agents":[]},"mcp":[],"skills":[]}`)
 
 	// Real legacy config in ~/.config/blackpie.
-	src := filepath.Join(cfg, "blackpie")
+	src := filepath.Join(cfg, "dial")
 	writeFile(filepath.Join(src, "providers.json"), `{"providers":[{"id":"real"}]}`)
 	writeFile(filepath.Join(src, "plugins.yml"), "custom: true\n")
 	writeFile(filepath.Join(src, "library.json"), `{"instructions":{"agents":["claude"]},"mcp":[],"skills":[{"name":"s1","agents":["claude"]}]}`)
@@ -389,27 +389,27 @@ func TestMigratePreservesSymlinksAndRespectsXDGState(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(extSkill, "SKILL.md"), []byte("# skill\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	srcSkills := filepath.Join(cfg, "blackpie", "library", "skills")
+	srcSkills := filepath.Join(cfg, "dial", "library", "skills")
 	if err := os.MkdirAll(srcSkills, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(cfg, "blackpie", "settings.json"), []byte(`{"theme":"dark"}`), 0o600); err != nil {
+	if err := os.WriteFile(filepath.Join(cfg, "dial", "settings.json"), []byte(`{"theme":"dark"}`), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	linkSrc := filepath.Join(srcSkills, "linked-skill")
 	if err := makeLink(extSkill, linkSrc); err != nil {
 		t.Skipf("makeLink unsupported here: %v", err)
 	}
-	if err := os.MkdirAll(filepath.Join(home, ".cache", "blackpie"), 0o755); err != nil {
+	if err := os.MkdirAll(filepath.Join(home, ".cache", "dial"), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(home, ".cache", "blackpie", "c.json"), []byte("1"), 0o600); err != nil {
+	if err := os.WriteFile(filepath.Join(home, ".cache", "dial", "c.json"), []byte("1"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.MkdirAll(filepath.Join(state, "blackpie"), 0o755); err != nil {
+	if err := os.MkdirAll(filepath.Join(state, "dial"), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(state, "blackpie", "app.log"), []byte("log"), 0o600); err != nil {
+	if err := os.WriteFile(filepath.Join(state, "dial", "app.log"), []byte("log"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 

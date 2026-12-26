@@ -91,13 +91,13 @@ const modelUsage = `usage:
   blackpie model disabled                          the disabled list, and the models each one turns off now
   blackpie model suffix [on|own|off|id|first]      whether the agents' lists name each model with its provider
   blackpie model suffix <agent> [<mode>|every]     one agent's own, or every agent's again
-                                                 (or "routing group") after it: on, as by default, "Sol · OpenAI";
-                                                 own, a name you gave a model just as you wrote it, "Opus 5.5",
-                                                 the others as on; off, "Sol" alone — but two a list would name
-                                                 the same keep it; id, each by the id it is asked for by,
-                                                 "openai/sol", a name you gave as you wrote it; first, the
-                                                 provider before the name, "OpenAI · Sol", so a picker sorting
-                                                 by name keeps each provider's together
+                                                   (or "routing group") after it: on, as by default, "Sol · OpenAI";
+                                                   own, a name you gave a model just as you wrote it, "Opus 5.5",
+                                                   the others as on; off, "Sol" alone — but two a list would name
+                                                   the same keep it; id, each by the id it is asked for by,
+                                                   "openai/sol", a name you gave as you wrote it; first, the
+                                                   provider before the name, "OpenAI · Sol", so a picker sorting
+                                                   by name keeps each provider's together
   blackpie model compact [on|off|<size>]           whether Codex, Claude Code and Grok Build compact a long
                                                    conversation at 272K: on, as by default, for a model of a
                                                    longer window (in Claude Code, a Claude model runs to its

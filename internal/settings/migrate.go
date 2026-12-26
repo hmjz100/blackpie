@@ -29,7 +29,7 @@ var webMigrateSkip = []string{
 // data root before startUp runs settings.Migrate. They must neither block
 // migration into an otherwise empty destination nor be copied from a legacy
 // source over a live process's lease.
-var runtimeNames = []string{".blackpie-runtime", ".blackpie-runtime"}
+var runtimeNames = []string{".blackpie-runtime"}
 
 // bootstrapConfigNames are files/folders that an unconfigured launch writes
 // automatically (plugins.yml, install-id, startup quiet markers, generated
@@ -118,11 +118,19 @@ func migrateOn(goos, exe string) bool {
 	case "windows":
 		if local := localAppDataDir(home); local != "" {
 			dstSys := filepath.Join(local, appdir.AppName, "cache")
-			copyTreeIfEmpty(filepath.Join(local, "blackpie"), dstSys, func(rel string) bool {
-				return rel == "logs" || rel == filepath.Join("bun", "install-cache")
-			})
+			for _, legacy := range []string{"blackpie", "dial"} {
+				if copyTreeIfEmpty(filepath.Join(local, legacy), dstSys, func(rel string) bool {
+					return rel == "logs" || rel == filepath.Join("bun", "install-cache")
+				}) {
+					break
+				}
+			}
 			dstLogs := filepath.Join(local, appdir.AppName, "logs")
-			copyTreeIfEmpty(filepath.Join(local, "blackpie", "logs"), dstLogs, nil)
+			for _, legacy := range []string{"blackpie", "dial"} {
+				if copyTreeIfEmpty(filepath.Join(local, legacy, "logs"), dstLogs, nil) {
+					break
+				}
+			}
 
 			dstWeb := filepath.Join(local, appdir.AppName, "webview2")
 			if appData := appdir.Getenv("APPDATA"); appData != "" {
@@ -158,7 +166,11 @@ func migrateOn(goos, exe string) bool {
 			}
 			logsRoot := filepath.Join(home, "Library", "Logs")
 			dstLogs := filepath.Join(logsRoot, appdir.AppName)
-			copyTreeIfEmpty(filepath.Join(logsRoot, "blackpie"), dstLogs, nil)
+			for _, legacy := range []string{"blackpie", "dial"} {
+				if copyTreeIfEmpty(filepath.Join(logsRoot, legacy), dstLogs, nil) {
+					break
+				}
+			}
 		}
 	default:
 		stateRoot := ""
@@ -169,7 +181,11 @@ func migrateOn(goos, exe string) bool {
 		}
 		if stateRoot != "" {
 			dstLogs := filepath.Join(stateRoot, appdir.AppName)
-			copyTreeIfEmpty(filepath.Join(stateRoot, "blackpie"), dstLogs, nil)
+			for _, legacy := range []string{"blackpie", "dial"} {
+				if copyTreeIfEmpty(filepath.Join(stateRoot, legacy), dstLogs, nil) {
+					break
+				}
+			}
 		}
 	}
 	return cfgMigrated
@@ -216,10 +232,46 @@ func copyTreeIfEmpty(src, dst string, skip func(rel string) bool) bool {
 	if fi, err := os.Stat(src); err != nil || !fi.IsDir() {
 		return false
 	}
-	if dirEmptyOrRuntime(src) {
+	if !dirHasCopyableEntry(src, dst, skip) {
 		return false
 	}
 	return copyTreeInto(src, dst, skip)
+}
+
+func dirHasCopyableEntry(src, dst string, skip func(rel string) bool) bool {
+	dstRel, err := filepath.Rel(src, dst)
+	if err != nil || dstRel == "." || dstRel == ".." || strings.HasPrefix(dstRel, ".."+string(filepath.Separator)) {
+		dstRel = ""
+	}
+	found := false
+	err = filepath.WalkDir(src, func(p string, d os.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		rel, err := filepath.Rel(src, p)
+		if err != nil {
+			return err
+		}
+		if rel == "." {
+			return nil
+		}
+		if dstRel != "" && rel == dstRel {
+			if d.IsDir() {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		first := strings.Split(rel, string(filepath.Separator))[0]
+		if slices.Contains(runtimeNames, first) || isInstanceLock(rel) || skip != nil && skip(rel) {
+			if d.IsDir() {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		found = true
+		return filepath.SkipAll
+	})
+	return err == nil && found
 }
 
 // dirEmptyOrRuntime reports whether dir does not exist or contains nothing
@@ -311,6 +363,14 @@ func copyTreeInto(src, dst string, skip func(rel string) bool) bool {
 		}
 		rel, _ := filepath.Rel(src, p)
 		if rel != "." {
+			dstRel, dstErr := filepath.Rel(src, dst)
+			if dstErr == nil && dstRel != "." && dstRel != ".." &&
+				!strings.HasPrefix(dstRel, ".."+string(filepath.Separator)) && rel == dstRel {
+				if d.IsDir() {
+					return filepath.SkipDir
+				}
+				return nil
+			}
 			first := strings.Split(rel, string(filepath.Separator))[0]
 			if slices.Contains(runtimeNames, first) || isInstanceLock(rel) {
 				if d.IsDir() {

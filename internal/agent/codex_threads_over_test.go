@@ -76,9 +76,9 @@ func TestCodexThreadsFollowBlackpieIn(t *testing.T) {
 		if b2, _ := os.ReadFile(plainPath); string(b2) != strings.Replace(string(b), `"model_provider":"blackpie"`, `"model_provider":"openai"`, 1) {
 			t.Fatalf("rollout not as it was:\n%s", b2)
 		}
-		// No backup of the history is left in the trash.
-		if l, _ := filepath.Glob(filepath.Join(settings.Dir(), "trash", "codex-provider", "*"+plain)); len(l) > 0 {
-			t.Fatalf("copied: %v", l)
+		// The provider move keeps its recovery copy for the retention window.
+		if l, _ := filepath.Glob(filepath.Join(settings.Dir(), "trash", "codex-provider", "*"+plain)); len(l) != 1 {
+			t.Fatalf("recovery copies: %v, want one", l)
 		}
 	})
 	t.Run("on a provider of the user's before", func(t *testing.T) {

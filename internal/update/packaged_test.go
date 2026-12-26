@@ -40,14 +40,13 @@ func TestPackagedByPacman(t *testing.T) {
 	if p == nil || p.Manager != "pacman" || p.Package != "blackpie-bin" {
 		t.Fatalf("/usr/bin/blackpie from blackpie-bin: %+v", p)
 	}
-	if c := p.Command(); c != "yay -S blackpie-bin" {
+	if c := p.Command(); c != "sudo pacman -Syu" {
 		t.Fatalf("command %q", c)
 	}
-	if s := p.Say(); !strings.Contains(s, "pacman") || !strings.Contains(s, "yay -S blackpie-bin") {
+	if s := p.Say(); !strings.Contains(s, "pacman") || !strings.Contains(s, "sudo pacman -Syu") || strings.Contains(s, "yay") {
 		t.Fatalf("said %q", s)
 	}
-	// this fork's package comes from this fork's pacman repository, so
-	// pacman is what upgrades it
+	// this fork's package comes from its own pacman repository
 	m := packagedIn(root, "linux", "/usr/bin/blackpie")
 	if m == nil || m.Manager != "pacman" || m.Package != "blackpie-bin" || m.Command() != "sudo pacman -Syu" {
 		t.Fatalf("/usr/bin/blackpie from blackpie-bin: %+v", m)

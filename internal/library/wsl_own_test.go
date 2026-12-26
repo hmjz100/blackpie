@@ -25,6 +25,9 @@ func TestWSLOwnFolderTargets(t *testing.T) {
 	t.Cleanup(agent.FakeWSL(map[string]string{
 		"Ubuntu": "home:/home/me\ndir:.hermes\nbin:hermes\ndir:.omp\nbin:omp\ndir:.factory\nbin:droid\ndir:.config/opencode\nbin:opencode\ndir:.claude\n",
 	}, map[string]string{"Ubuntu": root}))
+	if _, err := SetMCPHub(false); err != nil {
+		t.Fatal(err)
+	}
 
 	const hermes = "hermes@wsl:Ubuntu"
 	want := map[string][2]string{ // MCP, skills

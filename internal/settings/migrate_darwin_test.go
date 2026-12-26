@@ -49,23 +49,23 @@ func TestDarwinMigrateNativePathsAndRuntimeLease(t *testing.T) {
 		t.Fatalf("Logs() = %q, want %q", appdir.Logs(), wantLogs)
 	}
 
-	// Seed legacy macOS blackpie files, including a folder-linked skill symlink.
+	// Seed legacy macOS dial files, including a folder-linked skill symlink.
 	extSkill := filepath.Join(home, "dev", "my-skill")
 	writeFile(filepath.Join(extSkill, "SKILL.md"), "---\nname: my-skill\n---\nbody\n")
-	writeFile(filepath.Join(home, ".config", "blackpie", "providers.json"), `{"providers":[{"id":"mac-p1"}]}`)
-	writeFile(filepath.Join(home, ".config", "blackpie", "settings.json"), `{"theme":"dark"}`)
-	writeFile(filepath.Join(home, ".config", "blackpie", "plugins.yml"), "custom: true\n")
-	writeFile(filepath.Join(home, ".config", "blackpie", ".blackpie-runtime", "run-live"), "stale")
-	srcSkillLink := filepath.Join(home, ".config", "blackpie", "library", "skills", "my-skill")
+	writeFile(filepath.Join(home, ".config", "dial", "providers.json"), `{"providers":[{"id":"mac-p1"}]}`)
+	writeFile(filepath.Join(home, ".config", "dial", "settings.json"), `{"theme":"dark"}`)
+	writeFile(filepath.Join(home, ".config", "dial", "plugins.yml"), "custom: true\n")
+	writeFile(filepath.Join(home, ".config", "dial", ".blackpie-runtime", "run-live"), "stale")
+	srcSkillLink := filepath.Join(home, ".config", "dial", "library", "skills", "my-skill")
 	if err := os.MkdirAll(filepath.Dir(srcSkillLink), 0o755); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.Symlink(extSkill, srcSkillLink); err != nil {
 		t.Fatal(err)
 	}
-	writeFile(filepath.Join(home, ".cache", "blackpie", "catalog.json"), `{"mac":true}`)
-	writeFile(filepath.Join(home, "Library", "Caches", "blackpie", "market.json"), `{"v":2}`)
-	writeFile(filepath.Join(home, "Library", "Logs", "blackpie", "serve.log"), "daemon-log\n")
+	writeFile(filepath.Join(home, ".cache", "dial", "catalog.json"), `{"mac":true}`)
+	writeFile(filepath.Join(home, "Library", "Caches", "dial", "market.json"), `{"v":2}`)
+	writeFile(filepath.Join(home, "Library", "Logs", "dial", "serve.log"), "daemon-log\n")
 
 	// Simulate datamove.Start + an empty first launch having already populated
 	// .blackpie-runtime and bootstrap files in ~/.config/blackpie and caches.
