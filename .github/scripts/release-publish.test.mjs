@@ -98,7 +98,9 @@ test('asset manifest accepts all 19 blackpie builds and rejects upstream names',
   runInNewContext(script('release-assets.mjs'), adapters);
   assert.equal(written.path, 'dist/SHA256SUMS');
   assert.deepEqual(written.text.trim().split('\n').map((line) => line.split('  ')[1]), assets);
-  assert.throws(() => runInNewContext(script('release-assets.mjs'), { ...adapters, readdirSync: () => assets.map((a) => a.replace('blackpie-', 'blackpie-')) }), /Expected exactly 19/);
+  for (const upstream of ['moepie-', 'magpie-']) {
+    assert.throws(() => runInNewContext(script('release-assets.mjs'), { ...adapters, readdirSync: () => [assets[0].replace('blackpie-', upstream), ...assets.slice(1)] }), /Expected exactly 19/);
+  }
   // the Arch packages are named for the version: without one, nothing matches
   assert.throws(() => runInNewContext(script('release-assets.mjs'), { ...adapters, process: { env: {} } }), /VERSION is unset/);
 });
