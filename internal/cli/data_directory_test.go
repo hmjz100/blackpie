@@ -39,16 +39,16 @@ func TestDataStartupDoesNotBlockLegacyConfigMigrate(t *testing.T) {
 	appdir.UseExecutable(exe)
 	t.Cleanup(func() { appdir.UseExecutable("") })
 
-	if err := os.MkdirAll(filepath.Join(cfg, "blackpie"), 0o755); err != nil {
+	if err := os.MkdirAll(filepath.Join(cfg, "dial"), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(cfg, "blackpie", "providers.json"), []byte(`{"providers":[{"id":"kept"}]}`), 0o600); err != nil {
+	if err := os.WriteFile(filepath.Join(cfg, "dial", "providers.json"), []byte(`{"providers":[{"id":"kept"}]}`), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.MkdirAll(filepath.Join(cache, "blackpie"), 0o755); err != nil {
+	if err := os.MkdirAll(filepath.Join(cache, "dial"), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(cache, "blackpie", "catalog.json"), []byte(`{"ok":true}`), 0o600); err != nil {
+	if err := os.WriteFile(filepath.Join(cache, "dial", "catalog.json"), []byte(`{"ok":true}`), 0o600); err != nil {
 		t.Fatal(err)
 	}
 

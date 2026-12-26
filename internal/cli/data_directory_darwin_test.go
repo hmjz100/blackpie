@@ -45,10 +45,10 @@ func TestDarwinDataStartupThenMigrateEndToEnd(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	writeFile(filepath.Join(home, ".config", "blackpie", "providers.json"), `{"providers":[{"id":"darwin-live"}]}`)
-	writeFile(filepath.Join(home, ".cache", "blackpie", "catalog.json"), `{"ok":1}`)
-	writeFile(filepath.Join(home, "Library", "Caches", "blackpie", "market.json"), `{"ok":2}`)
-	writeFile(filepath.Join(home, "Library", "Logs", "blackpie", "serve.log"), "ok-log")
+	writeFile(filepath.Join(home, ".config", "dial", "providers.json"), `{"providers":[{"id":"darwin-live"}]}`)
+	writeFile(filepath.Join(home, ".cache", "dial", "catalog.json"), `{"ok":1}`)
+	writeFile(filepath.Join(home, "Library", "Caches", "dial", "market.json"), `{"ok":2}`)
+	writeFile(filepath.Join(home, "Library", "Logs", "dial", "serve.log"), "ok-log")
 
 	lease, err := datamove.Start(exe)
 	if err != nil {

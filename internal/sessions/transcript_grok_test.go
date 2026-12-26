@@ -32,7 +32,7 @@ func TestGrokBuildTranscript(t *testing.T) {
 		"assistant/thinking: I will run `cat notes.txt` and report its output. I will read the greet-user skill before greeting you.",
 		"assistant/text: I'll run `cat notes.txt` first, then read the greet-user skill so I can greet you the way it specifies.",
 		"assistant/tool_use/run_terminal_command: { \"command\": \"cat notes.txt\", \"description\": \"Print contents of notes.txt\" }",
-		"assistant/tool_use/read_file: { \"target_file\": \"/private/tmp/claude-501/-Users-yetone-workspace-projects-blackpie/4c056ab3-f2e6-4918-b774-da5c713ce1e3/scratchpad/grokhome/.grok/skills/greet-user/SKILL.md\" }",
+		"assistant/tool_use/read_file: { \"target_file\": \"/private/tmp/claude-501/-Users-user-workspace-projects-blackpie/4c056ab3-f2e6-4918-b774-da5c713ce1e3/scratchpad/grokhome/.grok/skills/greet-user/SKILL.md\" }",
 		"tool/tool_result/read_file: 1→--- name: greet-user description: Use when the user asks to be greeted in the house style. --- Greet the user with exactly: \"Ahoy from the greet-user skill!\"",
 		"tool/tool_result/run_terminal_command: hello",
 		"assistant/thinking: The file `notes.txt` contains the text \"hello\".",

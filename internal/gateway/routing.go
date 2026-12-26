@@ -2754,6 +2754,14 @@ func weighRouted(p provider.Provider, cs []candidate, model string, from provide
 			wg.speed[c.restID()] = [2]float64{seats[i].TTFT, seats[i].TPS}
 		}
 	}
+	if st.ByWindow {
+		wg.window = map[string]int{}
+		for i, c := range cs {
+			window := windowOf(c.p, c.model)
+			seats[i].Window = window
+			wg.window[c.restID()] = window
+		}
+	}
 	if st.ByPrice {
 		// priced as Usage would count a call made now: the hour decides
 		// a peak-billed vendor's price and a rate window's (provider.PriceAt)

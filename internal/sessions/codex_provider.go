@@ -1239,7 +1239,7 @@ func relabelHeadCopy(path, from, to string, fi os.FileInfo) (bool, error) {
 		return false, err
 	}
 	defer in.Close()
-	reader := bufio.NewReaderSize(io.LimitReader(in, 1<<20), 64<<10)
+	reader := bufio.NewReaderSize(io.LimitReader(in, relabelLine), 64<<10)
 	line, err := reader.ReadBytes('\n')
 	if errors.Is(err, io.EOF) {
 		return false, nil
@@ -1251,6 +1251,12 @@ func relabelHeadCopy(path, from, to string, fi os.FileInfo) (bool, error) {
 		return false, nil
 	}
 	provider := gjson.GetBytes(line, "payload.model_provider")
+	if !gjson.GetBytes(line, "payload").IsObject() {
+		return false, nil
+	}
+	if !provider.Exists() || provider.Type == gjson.Null || provider.Type == gjson.String && provider.Str == "" {
+		return true, nil
+	}
 	if provider.Type != gjson.String {
 		return false, nil
 	}
